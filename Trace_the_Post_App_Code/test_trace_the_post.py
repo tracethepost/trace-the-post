@@ -1,7 +1,9 @@
-"""Logic tests for the Trace the Post v4 scoring engine.
+"""Logic tests for the Trace the Post scoring engine (v4 checklist,
+v5 engine, Dec 7, 2026).
 
 These test the SCORING LOGIC only — thresholds, detectors, the A4/A7
-rule, A8 date math, the C-signal fold, and the screenshot OCR path
+rule, A8 date math, the C-signal fold, claim ranking and query
+normalization, the B1 2+ auto-fire rule, and the screenshot OCR path
 (stubbed — no live OCR service is touched). They use synthetic inputs,
 not real posts. The engine has NOT been validated against the 40
 hand-scored posts: the test dataset build was stopped Nov 30, 2026.
@@ -30,10 +32,12 @@ from trace_the_post import (
     factcheck_explorer_link,
     label,
     months_between,
+    normalize_factcheck_query,
     ocr_extract_text,
     prepare_image_for_ocr,
     score_post,
     search_fact_checks,
+    _split_sentences,
 )
 
 
@@ -550,13 +554,80 @@ class TestB1Preflag(unittest.TestCase):
             detect_b1_preflag("The library book sale is on Saturday."),
             [])
 
-    def test_preflag_never_fires_b1(self):
-        post = base_post(text="This is a total hoax, wake up!")
+    def test_single_match_preflag_never_fires_b1(self):
+        # One distinct loaded word is only a pre-flag: it never fires
+        # B1 on its own. (Two or more distinct matches DO auto-fire —
+        # see test_two_distinct_matches_autofire_b1 below. This test
+        # was updated for the v5 B1 rule; it previously used two
+        # matches, which now fire.)
+        post = base_post(text="This is a total hoax!")
         result = score_post(post)
         self.assertNotIn("B1", result["fired"])
         self.assertEqual(result["layer_b_total"], 0)
         self.assertIn("hoax", result["auto"]["b1_preflag"])
         self.assertTrue(any("pre-flag" in n for n in result["notes"]))
+
+    def test_two_distinct_matches_autofire_b1(self):
+        post = base_post(text="This is a total hoax, wake up!")
+        result = score_post(post)
+        self.assertIn("B1", result["fired"])
+        self.assertEqual(result["layer_b_total"], 3)
+        self.assertEqual(result["layer_b_label"], "Medium")
+        self.assertIn("hoax", result["fired"]["B1"]["reason"])
+        self.assertIn("wake up", result["fired"]["B1"]["reason"])
+
+    def test_same_word_twice_is_one_match(self):
+        self.assertEqual(
+            detect_b1_preflag("hoax, hoax, what a hoax!"), ["hoax"])
+        post = base_post(text="hoax, hoax, what a hoax!")
+        self.assertNotIn("B1", score_post(post)["fired"])
+
+    def test_new_loaded_words_found(self):
+        words = detect_b1_preflag(
+            "BREAKING: bombshell data — explosive and shocking. "
+            "They're hiding it. How long can they ignore this?")
+        self.assertIn("bombshell", words)
+        self.assertIn("explosive", words)
+        self.assertIn("shocking", words)
+        self.assertIn("they're hiding", words)
+        self.assertIn("ignore this", words)
+
+    def test_harris_post_autofires_b1(self):
+        post = base_post(
+            text="BREAKING: Nicolas Hulscher just dropped bombshell "
+                 "vaccine harm data on the record at a Michigan House "
+                 "Oversight Hearing that Henry Ford refused to attend. "
+                 "How long can they ignore this?")
+        result = score_post(post)
+        self.assertIn("B1", result["fired"])
+        self.assertEqual(result["layer_b_total"], 3)
+        self.assertIn("bombshell", result["auto"]["b1_preflag"])
+        self.assertIn("ignore this", result["auto"]["b1_preflag"])
+
+    def test_b1_override_suppresses_autofire(self):
+        post = base_post(text="This is a total hoax, wake up!",
+                         b1_override=True)
+        result = score_post(post)
+        self.assertNotIn("B1", result["fired"])
+        self.assertEqual(result["layer_b_total"], 0)
+        self.assertTrue(any("unchecked" in n for n in result["notes"]))
+
+    def test_how_checked_names_autofire(self):
+        post = base_post(text="This is a total hoax, wake up!")
+        checked = build_how_checked(post, score_post(post))
+        self.assertIn("fired on its own", checked)
+        self.assertIn("hoax", checked)
+
+    def test_how_checked_names_override(self):
+        post = base_post(text="This is a total hoax, wake up!",
+                         b1_override=True)
+        checked = build_how_checked(post, score_post(post))
+        self.assertIn("unchecked", checked)
+
+    def test_how_checked_single_match_does_not_count(self):
+        post = base_post(text="This is a total hoax!")
+        checked = build_how_checked(post, score_post(post))
+        self.assertIn("does not count on its own", checked)
 
     def test_confirmed_b1_fires(self):
         post = base_post(
@@ -565,6 +636,246 @@ class TestB1Preflag(unittest.TestCase):
         result = score_post(post)
         self.assertIn("B1", result["fired"])
         self.assertEqual(result["layer_b_total"], 3)
+
+
+class TestSentenceSplitting(unittest.TestCase):
+    def test_vs_does_not_split(self):
+        pieces = _split_sentences(
+            "This is the STRONGEST, most COMPREHENSIVE, and LARGEST "
+            "vaccinated vs. unvaccinated birth cohort study ever conducted. "
+            "The numbers were striking.")
+        self.assertEqual(len(pieces), 2)
+        self.assertIn("vaccinated vs. unvaccinated", pieces[0])
+
+    def test_quote_with_vs_stays_whole_claim(self):
+        claims = extract_claims(
+            '"This is the STRONGEST, most COMPREHENSIVE, and LARGEST '
+            "vaccinated vs. unvaccinated birth cohort study looking at "
+            'chronic disease outcomes EVER conducted."')
+        self.assertEqual(len(claims), 1)
+        self.assertIn("vaccinated vs. unvaccinated", claims[0])
+
+    def test_dr_does_not_split(self):
+        claims = extract_claims(
+            "Dr. Marcus Zervos said the study was flawed in 2024.")
+        self.assertEqual(len(claims), 1)
+        self.assertIn("Dr. Marcus Zervos", claims[0])
+
+    def test_us_does_not_split(self):
+        claims = extract_claims(
+            "The U.S. Senate held a hearing in September 2025.")
+        self.assertEqual(len(claims), 1)
+        self.assertIn("U.S. Senate", claims[0])
+
+    def test_eg_does_not_split(self):
+        claims = extract_claims(
+            "Vaccines, e.g. measles shots, were given to 500 children "
+            "in 2024.")
+        self.assertEqual(len(claims), 1)
+
+    def test_initial_does_not_split(self):
+        claims = extract_claims(
+            "J. Smith reported the results in 2024.")
+        self.assertEqual(len(claims), 1)
+
+    def test_ordinary_split_still_works(self):
+        claims = extract_claims(
+            "The mayor resigned in 2024. The council voted 9 to 2.")
+        self.assertEqual(len(claims), 2)
+
+    def test_newline_still_splits(self):
+        claims = extract_claims(
+            "- Asthma: 553% higher in vaccinated\n"
+            "- Autism: 180% higher in vaccinated")
+        self.assertEqual(len(claims), 2)
+
+
+class TestClaimRanking(unittest.TestCase):
+    HARRIS_TEXT = (
+        "BREAKING: Nicolas Hulscher just dropped bombshell vaccine harm "
+        "data on the record at a Michigan House Oversight Hearing that "
+        "Henry Ford refused to attend.\n"
+        '"ALL 22 chronic disease categories were proportionally HIGHER '
+        'in these vaccinated children."\n'
+        '"This is the STRONGEST, most COMPREHENSIVE, and LARGEST '
+        "vaccinated vs. unvaccinated birth cohort study looking at "
+        'chronic disease outcomes EVER conducted."\n'
+        "- Any chronic condition: 250% higher in vaccinated\n"
+        "- Asthma: 553% higher in vaccinated\n"
+        "- Atopic disease: 386% higher in vaccinated\n"
+        "- Autoimmune disease: 1,120% higher in vaccinated\n"
+        "- Neurodevelopmental disorders: 1,254% higher in vaccinated\n"
+        "- Autism: 180% higher in vaccinated\n"
+        "- Speech disorders: 803% higher in vaccinated\n"
+        "- Mental health disorders: 696% higher in vaccinated")
+
+    def test_numeric_claims_win_over_headline_and_quote(self):
+        claims = extract_claims(self.HARRIS_TEXT)
+        joined = " ".join(claims)
+        self.assertEqual(len(claims), 5)
+        self.assertIn("553%", joined)
+        self.assertIn("250%", joined)
+        self.assertIn("22 chronic disease", joined)
+        # The headline and the hype quote are less checkable than the
+        # numbers, so they do not take slots.
+        self.assertNotIn("BREAKING", joined)
+        self.assertNotIn("STRONGEST", joined)
+
+    def test_kept_claims_in_original_order(self):
+        claims = extract_claims(self.HARRIS_TEXT)
+        positions = [self.HARRIS_TEXT.index(c) for c in claims]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_quote_not_split_at_vs(self):
+        claims = extract_claims(self.HARRIS_TEXT)
+        self.assertFalse(any(c.rstrip().endswith("vs.")
+                             for c in claims))
+
+    def test_short_numeric_list_item_kept(self):
+        # A short list item is still a checkable claim when it carries
+        # a number — this is the Harris-post shape ("- Asthma: 553%
+        # higher"), which the old 4-word minimum dropped.
+        claims = extract_claims("- Asthma: 553% higher")
+        self.assertEqual(len(claims), 1)
+        self.assertIn("553%", claims[0])
+        claims = extract_claims("- Autism: 180% higher")
+        self.assertEqual(len(claims), 1)
+        self.assertIn("180%", claims[0])
+
+    def test_short_fragment_without_number_still_dropped(self):
+        self.assertEqual(extract_claims("Total disaster!"), [])
+        self.assertEqual(extract_claims("100%!"), [])
+
+    def test_real_caption_shape_keeps_numeric_claims(self):
+        # The actual Harris post: short list items ("- Asthma: 553%
+        # higher"), not the fuller test wording above. The numeric
+        # claims must still win the slots.
+        text = (
+            "BREAKING: Nicolas Hulscher just dropped bombshell vaccine "
+            "harm data on the record at a Michigan House Oversight "
+            "Hearing that Henry Ford refused to attend.\n"
+            '"ALL 22 chronic disease categories were proportionally '
+            'HIGHER in these vaccinated children."\n'
+            '"This is the STRONGEST, most COMPREHENSIVE, and LARGEST '
+            "vaccinated vs. unvaccinated birth cohort study looking at "
+            'chronic disease outcomes EVER conducted."\n'
+            "- Any chronic condition: 250% higher in vaccinated\n"
+            "- Asthma: 553% higher\n"
+            "- Atopic disease: 386% higher\n"
+            "- Autoimmune disease: 1,120% higher\n"
+            "- Neurodevelopmental disorders: 1,254% higher\n"
+            "- Autism: 180% higher\n"
+            "- Speech disorders: 803% higher\n"
+            "- Mental health disorders: 696% higher\n"
+            "How long can they ignore this?")
+        claims = extract_claims(text)
+        joined = " ".join(claims)
+        self.assertEqual(len(claims), 5)
+        self.assertIn("553%", joined)
+        self.assertIn("250%", joined)
+        self.assertIn("22 chronic disease", joined)
+        self.assertNotIn("BREAKING", joined)
+        self.assertNotIn("STRONGEST", joined)
+
+    def test_numeric_beats_year_only(self):
+        text = ("The law passed in 2019. "
+                "The budget rose by 1 percent in 2020. "
+                "The budget rose by 2 percent in 2021. "
+                "The budget rose by 3 percent in 2022. "
+                "The budget rose by 4 percent in 2023. "
+                "The budget rose by 5 percent in 2024.")
+        claims = extract_claims(text)
+        self.assertEqual(len(claims), 5)
+        self.assertNotIn("The law passed in 2019.", claims)
+
+    def test_numeric_beats_name_only(self):
+        text = ("Joe Biden signed the bill on Tuesday. "
+                "The budget rose by 1 percent in 2020. "
+                "The budget rose by 2 percent in 2021. "
+                "The budget rose by 3 percent in 2022. "
+                "The budget rose by 4 percent in 2023. "
+                "The budget rose by 5 percent in 2024.")
+        claims = extract_claims(text)
+        self.assertEqual(len(claims), 5)
+        self.assertNotIn("Joe Biden signed the bill on Tuesday.", claims)
+
+
+class TestQueryNormalization(unittest.TestCase):
+    def test_strips_surrounding_quotes(self):
+        self.assertEqual(
+            normalize_factcheck_query(
+                '"ALL 22 categories were higher in vaccinated children."'),
+            "ALL 22 categories were higher in vaccinated children.")
+
+    def test_strips_breaking_label(self):
+        self.assertEqual(
+            normalize_factcheck_query(
+                "BREAKING: Nicolas Hulscher dropped bombshell data at "
+                "the hearing in Michigan."),
+            "Nicolas Hulscher dropped bombshell data at the hearing "
+            "in Michigan.")
+        self.assertEqual(
+            normalize_factcheck_query("BREAKING The city library closed."),
+            "The city library closed.")
+
+    def test_strips_list_markers(self):
+        self.assertEqual(
+            normalize_factcheck_query(
+                "- Any chronic condition: 250% higher in vaccinated"),
+            "Any chronic condition: 250% higher in vaccinated")
+        self.assertEqual(
+            normalize_factcheck_query(
+                "• Asthma: 553% higher in vaccinated"),
+            "Asthma: 553% higher in vaccinated")
+        self.assertEqual(
+            normalize_factcheck_query(
+                "1. Autism: 180% higher in vaccinated"),
+            "Autism: 180% higher in vaccinated")
+
+    def test_truncates_long_query_at_word_boundary(self):
+        long_claim = ("Nicolas Hulscher just dropped bombshell vaccine "
+                      "harm data on the record at a Michigan House "
+                      "Oversight Hearing that Henry Ford refused to attend "
+                      "while presenting the reanalysis numbers.")
+        query = normalize_factcheck_query(long_claim)
+        self.assertLessEqual(len(query), 120)
+        self.assertTrue(long_claim.startswith(query))
+        # Cut at a word boundary, not mid-word.
+        self.assertNotEqual(query[-1], " ")
+        self.assertTrue(query == long_claim[:len(query)])
+
+    def test_empty_claim_is_empty_query(self):
+        self.assertEqual(normalize_factcheck_query(""), "")
+        self.assertEqual(normalize_factcheck_query("BREAKING:"), "")
+
+    def test_search_sends_normalized_query(self):
+        record = []
+
+        def _stub(payload):
+            import io
+
+            class _Resp:
+                def __enter__(self):
+                    return io.StringIO(payload)
+
+                def __exit__(self, *exc):
+                    return False
+
+            def fake_urlopen(request, timeout=None):
+                record.append(request.full_url)
+                return _Resp()
+
+            return fake_urlopen
+
+        found = search_fact_checks(
+            '"BREAKING: The city library closed in 2020"',
+            "test-key", urlopen=_stub('{"claims": []}'))
+        self.assertEqual(found["claim"],
+                         '"BREAKING: The city library closed in 2020"')
+        self.assertEqual(found["query"],
+                         "The city library closed in 2020")
+        self.assertIn("query=The+city+library+closed+in+2020", record[0])
+        self.assertNotIn("BREAKING", record[0])
 
 
 class TestAutoIntegration(unittest.TestCase):
@@ -1287,6 +1598,114 @@ class TestFactcheckWeb(unittest.TestCase):
         claims = extract_claims(post["text"])
         self.assertEqual(len(claims), 1)
         self.assertIn("$4 million", claims[0])
+
+
+class TestOrdinaryPostsRegression(unittest.TestCase):
+    """The 20 ordinary Maine posts from the Nov 30 hand tests must NOT
+    auto-fire B1 under the v5 rule (2+ distinct loaded words). The
+    texts are read from the hand-test files, not copied here, so the
+    guard tracks the files as they stand."""
+
+    FILES = ("Hand_Test_Posts.md", "Hand_Test_Posts_Round2.md")
+
+    def _ordinary_posts(self, filename):
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(here, "..", filename)
+        if not os.path.exists(path):
+            self.skipTest("hand-test file not present: %s" % filename)
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        part2 = lines[lines.index("## PART 2 — Ordinary, non-propaganda posts (11–20)") + 1:]
+        posts = []
+        current = None
+        for line in part2:
+            if line.startswith("### "):
+                if current:
+                    posts.append(" ".join(current))
+                current = []
+            elif line.startswith("> ") and current is not None:
+                current.append(line[2:].strip().strip('"'))
+        if current:
+            posts.append(" ".join(current))
+        return posts
+
+    def test_all_twenty_ordinary_posts_do_not_autofire_b1(self):
+        for filename in self.FILES:
+            posts = self._ordinary_posts(filename)
+            self.assertEqual(len(posts), 10, filename)
+            for text in posts:
+                words = detect_b1_preflag(text)
+                self.assertLess(
+                    len(words), 2,
+                    "%s: %r matched %s" % (filename, text[:60], words))
+                result = score_post(base_post(text=text))
+                self.assertNotIn("B1", result["fired"],
+                                 "%s: %r" % (filename, text[:60]))
+
+
+class TestB1WebOverride(unittest.TestCase):
+    def _form(self, text, **extra):
+        form = {
+            "text": text,
+            "ocr_text": "",
+            "text_source": "typed",
+            "ocr_note": "",
+            "account_name": "",
+            "account_type": "ordinary",
+            "post_date": "",
+            "post_url": "",
+            "age_months": "",
+            "has_photo": "",
+            "followers": "",
+            "following": "",
+            "generic_name": "",
+            "links_json": "[]",
+        }
+        form.update(extra)
+        return form
+
+    def test_check_page_preticks_b1_when_autofired(self):
+        import app as webapp
+        post = base_post(text="This is a total hoax, wake up!")
+        result = score_post(post)
+        html = webapp.check_page(post, result, [])
+        self.assertIn(
+            '<input type="checkbox" name="c_B1" value="yes" checked>',
+            html)
+        self.assertIn('name="b1_auto" value="yes"', html)
+
+    def test_check_page_single_match_not_preticked(self):
+        import app as webapp
+        post = base_post(text="This is a total hoax!")
+        result = score_post(post)
+        html = webapp.check_page(post, result, [])
+        self.assertIn(
+            '<input type="checkbox" name="c_B1" value="yes">', html)
+        self.assertNotIn('name="b1_auto"', html)
+
+    def test_final_post_override_flag_when_unticked(self):
+        import app as webapp
+        post = webapp._final_post(
+            self._form("This is a total hoax, wake up!",
+                       b1_auto="yes"))
+        self.assertTrue(post.get("b1_override"))
+
+    def test_final_post_no_override_when_left_ticked(self):
+        import app as webapp
+        post = webapp._final_post(
+            self._form("This is a total hoax, wake up!",
+                       b1_auto="yes", c_B1="yes"))
+        self.assertNotIn("b1_override", post)
+        self.assertTrue(post["manual"]["B1"]["fired"])
+
+    def test_override_roundtrip_suppresses_b1(self):
+        import app as webapp
+        post = webapp._final_post(
+            self._form("This is a total hoax, wake up!",
+                       b1_auto="yes"))
+        result = score_post(post)
+        self.assertNotIn("B1", result["fired"])
 
 
 if __name__ == "__main__":

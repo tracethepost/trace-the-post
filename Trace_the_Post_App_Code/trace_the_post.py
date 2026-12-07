@@ -27,9 +27,11 @@ door" now works from the pasted post text, not a questionnaire):
   - Domain age (A8): registration dates can be looked up live via RDAP
     (https://rdap.org, stdlib urllib, ~5s timeout). A lookup that fails
     or times out is "not verifiable", never a guess.
-  - B1 loaded wording is PRE-FLAGGED only: a small curated word list is
-    scanned, matched words are shown, and B1 fires only if the user
-    confirms — the engine never fires B1 on its own.
+  - B1 loaded wording: a small curated word list is scanned and the
+    matched words are shown. B1 fires on its own when two or more
+    DISTINCT loaded words or phrases match — one match alone is only a
+    pre-flag, and a reader can still confirm it, or uncheck it when the
+    app counted it and they disagree.
   - A5 (verbatim wording match) stays a manual confirm: there is no
     corpus to match against automatically.
   - Screenshots: the app can read the words out of a screenshot via
@@ -214,12 +216,13 @@ def extract_urls(text):
     return found
 
 
-# B1 loaded-framing pre-flag: a small curated list of loaded words and
-# phrases. A match NEVER fires B1 — it only shows the matched words and
-# asks the user to confirm. The list is deliberately narrow: words that
-# are loaded when aimed at people or groups, not ordinary reporting
-# words. ("Criminal", "terrorist", "invasion" and the like are left out —
-# they can be factual in real reporting.)
+# B1 loaded-framing: a small curated list of loaded words and phrases.
+# One distinct match is only a pre-flag — it is shown to the reader and
+# B1 fires only if they confirm it. Two or more DISTINCT matches fire
+# B1 on their own (see score_post). The list is deliberately narrow:
+# words that are loaded when aimed at people or groups, not ordinary
+# reporting words. ("Criminal", "terrorist", "invasion", "breaking" and
+# the like are left out — they can be factual in real reporting.)
 LOADED_WORDS = [
     "traitor", "treason", "scum", "evil", "disgusting",
     "despicable", "hoax", "scam", "liar", "brainwashed",
@@ -227,6 +230,8 @@ LOADED_WORDS = [
     "invader", "disgrace", "shameful", "pathetic", "sickening",
     "outrageous", "enemy of the people", "fake news", "deep state",
     "globalist", "corrupt",
+    "bombshell", "explosive", "shocking", "they're hiding",
+    "ignore this",
 ]
 
 # Singular entries only; the pattern allows an optional trailing "s"
@@ -239,9 +244,9 @@ _LOADED_RES = [
 
 def detect_b1_preflag(text):
     """Scan for loaded wording. Returns the matched words, in order of
-    first appearance. A non-empty list is a PRE-FLAG only — it never
-    fires B1. B1 fires only when the user confirms the framing is
-    designed to provoke rather than inform."""
+    first appearance, deduplicated. One match is a pre-flag only — B1
+    fires on it only when the user confirms. Two or more distinct
+    matches fire B1 on their own (the rule lives in score_post)."""
     matched = []
     for word, pattern in _LOADED_RES:
         if pattern.search(text or "") and word not in matched:
@@ -577,7 +582,40 @@ def factcheck_explorer_link(claim):
 
 # --- Claim extraction (rules-based, stdlib only) ---
 
-_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
+# Abbreviation-aware sentence splitting: a period after "vs.", "Dr.",
+# "U.S.", "e.g." and the like is not a sentence end. A newline always
+# is. A single capital letter is treated as an initial ("J. Smith").
+# (Trade-off: a sentence that genuinely ends on an abbreviation, e.g.
+# "...in the U.S. She left.", will not split there — a rare merge is
+# better than routinely chopping quotes in two at "vs.".)
+_ABBREVIATIONS = frozenset({
+    "vs", "v", "dr", "mr", "mrs", "ms", "st", "jr", "sr", "fig",
+    "approx", "dept", "est", "inc", "ltd", "mt", "gen", "gov", "rep",
+    "sen", "vol", "pp", "ed", "al", "u.s", "e.g", "i.e", "etc",
+    "ph.d", "m.d",
+})
+_SENTENCE_BOUNDARY = re.compile(r"([.!?]+[\"'”’)]*)\s+|(\n+)")
+
+
+def _split_sentences(text):
+    """Split text into sentences without splitting after an abbreviation
+    or an initial. Returns the pieces in order."""
+    text = text or ""
+    pieces = []
+    start = 0
+    for m in _SENTENCE_BOUNDARY.finditer(text):
+        if m.group(2) is not None:
+            pieces.append(text[start:m.start()])
+            start = m.end()
+            continue
+        before = text[:m.start(1)].rstrip()
+        token = before.split()[-1].rstrip(".").lower() if before.split() else ""
+        if token in _ABBREVIATIONS or re.fullmatch(r"[A-Z]", token or ""):
+            continue  # abbreviation or initial — not a sentence end
+        pieces.append(text[start:m.end(1)])
+        start = m.end()
+    pieces.append(text[start:])
+    return pieces
 
 # Keep-signals: a sentence is a checkable claim when it has at least one
 # of these — a number, a year/date, a quoted phrase, a causal claim, a
@@ -619,28 +657,53 @@ def _has_keep_signal(sentence):
         or _CLAIM_STAT.search(sentence))
 
 
+def _claim_rank(sentence):
+    """Checkability rank: numeric claims first, then dates, then named
+    entities, then causal/speech/statistic claims. The weights are
+    ordered so a number beats a date beats a name beats a causal or
+    speech claim; a claim with several signals outranks one with one.
+    """
+    rank = 0
+    if _CLAIM_NUMBER.search(sentence):
+        rank += 8
+    if _CLAIM_YEAR.search(sentence):
+        rank += 4
+    if _CLAIM_NAME.search(sentence):
+        rank += 2
+    if (_CLAIM_CAUSAL.search(sentence) or _CLAIM_SPEECH.search(sentence)
+            or _CLAIM_STAT.search(sentence)):
+        rank += 1
+    return rank
+
+
 def extract_claims(text):
     """Pull the checkable factual claims out of post text.
 
-    Splits the text into sentences and keeps the ones that carry a
+    Splits the text into sentences (abbreviation-aware, so "vs." or
+    "Dr." never splits a sentence) and keeps the ones that carry a
     checkable fact — numbers, dates, quotes, named entities, causal
     claims ("X causes Y"), "X said Y". Drops questions, calls to
     action, pure slogans, and opinion-only sentences with no checkable
-    content. Returns at most FACTCHECK_MAX_CLAIMS claims, in order,
+    content. Returns at most FACTCHECK_MAX_CLAIMS claims — the MOST
+    checkable ones, ranked numeric first, then dates, then named
+    entities, then causal/speech claims — in original text order,
     deduplicated. Links are stripped first (they are not claims).
     """
     cleaned = _BARE_DOMAIN_RE.sub("", _URL_RE.sub("", text or ""))
-    claims = []
+    candidates = []  # (original index, sentence, rank)
     seen = set()
-    for piece in _SENTENCE_SPLIT.split(cleaned):
+    for index, piece in enumerate(_split_sentences(cleaned)):
         sentence = " ".join(piece.split()).strip()
         if not sentence:
             continue
         if sentence.endswith("?"):
             continue  # a question is not a claim
         words = re.findall(r"[A-Za-z']+", sentence)
-        if len(words) < 4:
-            continue  # slogan or fragment
+        if len(words) < 4 and not (
+                _CLAIM_NUMBER.search(sentence) and len(words) >= 2):
+            continue  # slogan or fragment — unless it is a short
+            # numeric list item ("- Asthma: 553% higher"), which is a
+            # real checkable claim despite being short
         if not _has_keep_signal(sentence):
             continue  # opinion, slogan, or call to action with nothing checkable
         if _OPINION_OPENERS.match(sentence) and not (
@@ -652,18 +715,42 @@ def extract_claims(text):
         if key in seen:
             continue
         seen.add(key)
-        claims.append(sentence)
-        if len(claims) >= FACTCHECK_MAX_CLAIMS:
-            break
-    return claims
+        candidates.append((index, sentence, _claim_rank(sentence)))
+    # Keep the most checkable, in original text order.
+    candidates.sort(key=lambda c: (-c[2], c[0]))
+    kept = sorted(candidates[:FACTCHECK_MAX_CLAIMS], key=lambda c: c[0])
+    return [sentence for _, sentence, _ in kept]
 
 
 # --- Fact Check Tools API lookup (stdlib urllib) ---
 
+def normalize_factcheck_query(claim):
+    """Build the query sent to the Fact Check Tools API from a claim.
+
+    Fact-checkers phrase claims short and plain, so the verbatim post
+    text matches poorly: strip surrounding quotes, a leading BREAKING
+    label, and list markers ("- ", "• ", "1. "), collapse whitespace,
+    and cap at ~120 characters at a word boundary. Only the sent query
+    is normalized — the claim shown in the report stays verbatim.
+    """
+    query = (claim or "").strip()
+    query = query.strip("\"'“”‘’").strip()
+    query = re.sub(r"^(?:breaking:?(?:\s+|$))+", "", query,
+                   flags=re.IGNORECASE)
+    query = re.sub(r"^(?:[-•*]\s+|\d+[.)]\s+)", "", query)
+    query = " ".join(query.split())
+    if len(query) > 120:
+        cut = query[:120].rsplit(" ", 1)[0].strip()
+        query = cut or query[:120]
+    return query
+
+
 def search_fact_checks(claim, api_key, language="en", urlopen=None):
     """Look one claim up against published fact-checkers.
 
-    Returns {"claim", "claimant", "claim_date", "reviews", "error"}.
+    Returns {"claim", "query", "claimant", "claim_date", "reviews",
+    "error"}. "query" is the normalized query actually sent (see
+    normalize_factcheck_query); "claim" is the verbatim claim text.
     Reviews are at most FACTCHECK_MAX_REVIEWS, each with publisher,
     site, title, textualRating, url, reviewDate. No match is an empty
     reviews list with error None — not a failure. Any failure (network,
@@ -671,14 +758,15 @@ def search_fact_checks(claim, api_key, language="en", urlopen=None):
     `urlopen` is injectable for tests; defaults to urllib.request.urlopen.
     """
     opener = urlopen or urllib.request.urlopen
+    query = normalize_factcheck_query(claim)
     params = urllib.parse.urlencode({
-        "query": claim,
+        "query": query,
         "languageCode": language,
         "pageSize": 3,
         "key": api_key,
     })
-    result = {"claim": claim, "claimant": None, "claim_date": None,
-              "reviews": [], "error": None}
+    result = {"claim": claim, "query": query, "claimant": None,
+              "claim_date": None, "reviews": [], "error": None}
     try:
         request = urllib.request.Request(
             FACTCHECK_URL + "?" + params,
@@ -968,9 +1056,11 @@ def score_post(post, resolve_dates=False, rdap_lookup=None):
 
     Automatic from the pasted text: URL extraction (links in the text
     are merged with any supplied links), A1/A2 language, A4 state-media
-    links, A7 known-account match, B1 loaded-wording pre-flag (never a
-    fire on its own). When resolve_dates is True, missing domain
-    registration dates are looked up via RDAP first (see
+    links, A7 known-account match, B1 loaded wording (auto-fires when
+    two or more distinct loaded words or phrases match; a single match
+    is a pre-flag the reader confirms — or overrides with b1_override
+    when they disagree with an auto-fire). When resolve_dates is True,
+    missing domain registration dates are looked up via RDAP first (see
     enrich_links_with_rdap); a failed lookup stays "not verifiable".
     """
     text = post.get("text", "")
@@ -1103,15 +1193,30 @@ def score_post(post, resolve_dates=False, rdap_lookup=None):
         else:  # government_official
             add("A7", cand_evidence)
 
-    # --- Layer B: manual signals ---
-    # B1 pre-flag: loaded wording in the text is flagged for the user to
-    # confirm — it never fires B1 on its own.
+    # --- Layer B: B1 loaded framing ---
+    # Two or more DISTINCT loaded words/phrases fire B1 on their own —
+    # that much loaded wording is the framing, not a stray word. One
+    # match alone is only a pre-flag: it fires only if the reader
+    # confirms it. A reader who disagrees with an auto-fire can uncheck
+    # it on the step-2 page, which sets b1_override on the post and
+    # suppresses the auto-fire on the final scoring.
     b1_words = detect_b1_preflag(text)
     auto["b1_preflag"] = b1_words
-    if b1_words and not manual.get("B1", {}).get("fired"):
-        notes.append("B1 pre-flag: loaded wording found (%s) — B1 fires only "
-                     "if confirmed; not counted" % ", ".join(b1_words))
+    b1_auto = len(b1_words) >= 2 and not post.get("b1_override")
+    if b1_auto:
+        add("B1", "loaded framing — matched words: %s" % ", ".join(b1_words))
+    elif b1_words and not manual.get("B1", {}).get("fired"):
+        if post.get("b1_override"):
+            notes.append("B1 pre-flag: loaded wording found (%s) — the "
+                         "reader unchecked it, so B1 did not count"
+                         % ", ".join(b1_words))
+        else:
+            notes.append("B1 pre-flag: loaded wording found (%s) — a "
+                         "single match does not count on its own; B1 "
+                         "fires only if confirmed" % ", ".join(b1_words))
     for code in ("B1", "B2", "B3", "B4", "B5", "B6"):
+        if code == "B1" and "B1" in fired:
+            continue  # already fired (auto or manual) — keep that reason
         entry = manual.get(code, {}) or {}
         if entry.get("fired"):
             add(code, entry.get("evidence", "") or SIGNAL_DESCRIPTIONS[code])
@@ -1263,11 +1368,31 @@ def build_how_checked(post, result, factcheck=None):
                  "TASS, and RIA. %s" % account_line)
     preflag = auto.get("b1_preflag", [])
     if preflag:
-        lines.append("  - Loaded wording: the app scanned the text for a "
-                     "small list of loaded words and found: %s. Finding "
-                     "them does not count on its own — B1 fires only if "
-                     "you confirm the framing is meant to provoke rather "
-                     "than inform." % ", ".join(preflag))
+        if "B1" in result["fired"]:
+            if manual.get("B1", {}).get("fired"):
+                lines.append("  - Loaded wording: the app scanned the text "
+                             "for a small list of loaded words and found: "
+                             "%s. You confirmed the framing is meant to "
+                             "provoke rather than inform, so B1 fired."
+                             % ", ".join(preflag))
+            else:
+                lines.append("  - Loaded wording: the app scanned the text "
+                             "for a small list of loaded words and found: "
+                             "%s. Two or more distinct matches count as "
+                             "loaded framing, so B1 fired on its own."
+                             % ", ".join(preflag))
+        elif post.get("b1_override"):
+            lines.append("  - Loaded wording: the app scanned the text "
+                         "for a small list of loaded words and found: %s. "
+                         "That would have counted, but you unchecked the "
+                         "question, so B1 did not fire." % ", ".join(preflag))
+        else:
+            lines.append("  - Loaded wording: the app scanned the text "
+                         "for a small list of loaded words and found: %s. "
+                         "Only one distinct match was found, so it does "
+                         "not count on its own — B1 fires only if you "
+                         "confirm the framing is meant to provoke rather "
+                         "than inform." % ", ".join(preflag))
     else:
         lines.append("  - Loaded wording: the app scanned the text for a "
                      "small list of loaded words (such as 'traitor', "

@@ -26,8 +26,12 @@ questionnaire up front. The engine decides on its own:
   (https://rdap.org, stdlib only, ~5s timeout). A failed or timed-out
   lookup is "not verifiable", never a guess.
 - **Loaded wording (B1):** the text is scanned against a small curated
-  word list. A match is a PRE-FLAG only — the matched words are shown
-  and B1 fires only if the user confirms.
+  word list. Two or more DISTINCT matches fire B1 on their own — that
+  much loaded wording is the framing, not a stray word. One match alone
+  is only a pre-flag: the matched word is shown and B1 fires only if
+  the reader confirms it. On the quick-check page the loaded-wording
+  question comes pre-ticked when B1 auto-fired, and unticking it
+  overrides the auto-fire.
 - **A5 wording match** stays a manual confirm (no corpus to match
   against automatically).
 - **Screenshots (Dec 7, 2026):** when the post is a picture — a
@@ -54,9 +58,11 @@ questionnaire up front. The engine decides on its own:
 After the automatic scores, the app asks at most three quick optional
 confirms — unsourced claim (B2), impersonation (B3), fake persona
 (B6) — plus the loaded-wording confirm, which appears only when the
-pre-flag found loaded words, and one advanced wording-match confirm
-(A5). All default to no; all are optional. Account details (age,
-photo, followers) are one small optional group, not required.
+pre-flag found loaded words (pre-ticked when two or more matched, so
+B1 already counted — untick it to override), and one advanced
+wording-match confirm (A5). All default to no; all are optional.
+Account details (age, photo, followers) are one small optional group,
+not required.
 
 The post link the user gives is for reference only — the app never
 opens or fetches it.
@@ -151,15 +157,17 @@ Automatic: link extraction from the text, A1 (Cyrillic / Russian), A2
 (CJK / Chinese), A4 (state-media domain list), A7 (known-account match
 on the account name), A8 (domain age under 6 months, via supplied dates
 or a live RDAP lookup), C1 (account under 6 months), C2 (no profile
-photo), C3 (tiny followers + huge following, or generic name). B1 is
-pre-flagged only (loaded words found are shown, never counted).
+photo), C3 (tiny followers + huge following, or generic name). B1
+auto-fires when two or more distinct loaded words or phrases match;
+a single match is pre-flagged only (shown, never counted unless
+confirmed).
 
 Manual (human judgment, all optional in the web app): A3, A5, A6, A7
 (when the account is a government official, or the type is known but
-the name does not match the list), B1 (confirm only), B2, B3, B4, B5,
-B6. The web app asks at most three quick confirms (B2, B3, B6), plus
-the B1 confirm when the pre-flag found loaded words, and the A5
-advanced confirm.
+the name does not match the list), B1 (confirm a single match, or
+override an auto-fire), B2, B3, B4, B5, B6. The web app asks at most
+three quick confirms (B2, B3, B6), plus the B1 confirm when the
+pre-flag found loaded words, and the A5 advanced confirm.
 
 ## The web app (app.py)
 
@@ -207,7 +215,10 @@ steps, all in `trace_the_post.py`:
    AI): numbers, dates, quotes, named entities, causal claims ("X
    causes Y"), "X said Y". Questions, calls to action ("Share this!"),
    pure slogans, and opinion-only sentences are dropped. At most 5
-   claims per post.
+   claims per post — the 5 MOST checkable, ranked numeric first, then
+   dates, then named entities, then causal/speech claims, in original
+   text order. Sentence splitting is abbreviation-aware ("vs.", "Dr.",
+   "U.S.", "e.g." never split a sentence).
 2. **Look them up** — `search_fact_checks(claim, api_key)` queries the
    Google Fact Check Tools API (`GET
    https://factchecktools.googleapis.com/v1alpha1/claims:search`,
@@ -255,9 +266,20 @@ listed + search links, no live lookups).
   does not then go and verify it itself.
 - **Claim extraction is rules-based, not understanding.** It can miss
   a claim phrased unusually, keep a sentence that is not really a
-  claim, or split a sentence at an abbreviation ("Dr." splits a
-  sentence; the claim usually survives in the second half). At most 5
-  claims per post.
+  claim, or (rarely) merge two sentences when one genuinely ends on
+  an abbreviation ("...in the U.S. She left."). At most 5 claims per
+  post — the 5 most checkable, ranked numeric first. Very short bare
+  claims with no number, date, name, or quote ("Vaccines cause
+  autism.") can still be missed.
+- **Fact-check verdicts only cover ClaimReview-marked fact-checks.**
+  The API searches published fact-checks with ClaimReview markup
+  (Snopes, PolitiFact, Reuters Fact Check, and equivalents). Journal
+  critiques and news reporting are NOT in it — so a published
+  methodological critique (for example the 2026 Clinical Infectious
+  Diseases appraisal of the Henry Ford vaccinated-vs-unvaccinated
+  data) will never appear as a verdict, even when it directly bears
+  on the post's claims. "No fact-check found" means no fact-checker
+  has ruled on it in that database, not that the claim is sound.
 - **One verdict per claim is shown as the fact-checker's rating**,
   verbatim (e.g. "False", "Mostly False", "Missing Context"). The app
   does not combine or re-grade ratings, and it does not decide between
@@ -267,6 +289,63 @@ listed + search links, no live lookups).
   error in the report with the search link as the fallback, never a
   silent zero. Each report makes at most one API call per claim
   (at most 5).
+
+## v5 (Dec 7, 2026)
+
+Built after the first real-post test of the v4 fact-check layer. A
+Facebook post (David J Harris Jr., Nov 30, 2026 — the
+Hulscher/Henry Ford vaccinated-vs-unvaccinated numbers) scored A 0 /
+B 0 with all 5 checked claims "no fact-check found", even though its
+causal conclusion is unsupported. Three defects, three fixes:
+
+1. **Claim picking.** `extract_claims` took the FIRST 5 claims in
+   order, so the headline and the hype quote consumed the slots and
+   the specific numeric claims (asthma 553% higher, autism 180%
+   higher) were never looked up. It now keeps the 5 MOST checkable
+   claims — ranked numeric first, then dates, then named entities,
+   then causal/speech claims — in original text order. Sentence
+   splitting is abbreviation-aware (`_split_sentences`): "vs.",
+   "Dr.", "U.S.", "e.g.", "i.e.", "etc." and initials never split a
+   sentence, so a quote no longer breaks in two at "vs.".
+2. **Query normalization.** `search_fact_checks` sent each claim
+   verbatim — long sentences with quotes, caps, "BREAKING:" prefixes
+   and list markers ("- "), which match poorly against how
+   fact-checkers phrase claims. `normalize_factcheck_query` now strips
+   surrounding quotes, a leading BREAKING label, and list markers,
+   collapses whitespace, and caps the query at ~120 characters at a
+   word boundary. The claim shown in the report stays verbatim; only
+   the sent query is normalized, and it is returned as `"query"` in
+   the lookup result so tests can assert it.
+3. **B1 loaded framing auto-fires.** B1 never fired on its own: the
+   pre-flag only listed matched words and B1 needed a human confirm
+   the automated path never gives — so "bombshell", "BREAKING", "how
+   long can they ignore this?" scored zero. The word list is widened
+   modestly ("bombshell", "explosive", "shocking", "they're hiding",
+   "ignore this") and B1 now AUTO-FIRES when two or more DISTINCT
+   loaded words/phrases match, with the matched words as evidence. A
+   single match stays a pre-flag (fires only on confirm). On the
+   quick-check page the B1 question comes pre-ticked when B1
+   auto-fired and unticking it overrides the auto-fire
+   (`b1_override`); the API path fires it automatically. The
+   "How this was checked" section says plainly that B1 fired because
+   the loaded words matched.
+
+The checklist itself is unchanged (still v4 — the "checklist" string
+in `/health` stays `"v4"`); these are engine fixes, not new signals.
+174 logic tests pass (141 v4 tests, one updated for the intentional
+B1 behavior change, plus 33 new). Regression guard: none of the 20
+ordinary Maine posts from the hand tests auto-fires B1 — verified by
+`TestOrdinaryPostsRegression`, which reads the hand-test files
+directly.
+
+**Remaining honest limit:** the Fact Check Tools API only covers
+ClaimReview-marked fact-checks. Journal critiques and news reporting
+still will not appear as verdicts — for example the 2026 Clinical
+Infectious Diseases critique that found unequal follow-up and
+uncontrolled confounding in the Henry Ford data, or Henry Ford's own
+statement that its draft failed internal review. A post can therefore
+still come back "no fact-check found" on claims that published
+experts have already rebutted elsewhere.
 
 ## Known limits (carried over from v4)
 
@@ -295,9 +374,12 @@ listed + search links, no live lookups).
 - **RDAP lookups depend on the network and the registry.** A failed or
   timed-out lookup is "not verifiable", never a guess. At most 5 lookups
   per post, only when a post date is given.
-- **B1 pre-flag is a curated word list, not a judgment.** It shows
-  loaded words found in the text; B1 fires only if the user confirms.
-  Ordinary reporting words are deliberately left off the list.
+- **B1 is a curated word list, not a judgment.** It shows loaded
+  words found in the text; two or more distinct matches fire B1 on
+  their own, one match fires only if the reader confirms, and the
+  reader can uncheck an auto-fire they disagree with. Ordinary
+  reporting words are deliberately left off the list. Verified: none
+  of the 20 ordinary Maine posts from the hand tests auto-fires B1.
 - **OCR can misread.** The text the app reads out of a screenshot is
   shown for correction before scoring, and the report shows the text
   it read. Blurry, handwritten, or heavily stylized text may fail

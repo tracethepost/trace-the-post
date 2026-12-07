@@ -41,7 +41,10 @@ Design notes (from the v4 checklist, and from Mandy's Dec 6 direction):
     (unsourced claim, impersonation, fake persona), plus one loaded-
     wording confirm that only appears when the app spotted loaded words,
     and one advanced wording-match confirm for people who have checked
-    the operation reports. All default to no; all are optional.
+    the operation reports. All default to no; all are optional — except
+    the loaded-wording one, which comes pre-ticked when the app found
+    two or more distinct loaded words (that counts as loaded framing
+    on its own) and can be unticked to override it.
   - The report leads with Layer B (propaganda likelihood) and presents
     Layer A (origin) as supporting context. Never a flat yes/no. It ends
     with "How this was checked" — a plain-language account of every
@@ -165,12 +168,13 @@ a { color: #1a5fb4; }
 """
 
 
-def _confirm_block(code, question, hint):
+def _confirm_block(code, question, hint, checked=False):
     return (
         '<div class="q">'
-        '<label><input type="checkbox" name="c_%s" value="yes"> %s</label>'
+        '<label><input type="checkbox" name="c_%s" value="yes"%s> %s</label>'
         '<p class="hint">%s</p>'
-        "</div>" % (code, html.escape(question), html.escape(hint))
+        "</div>" % (code, " checked" if checked else "",
+                    html.escape(question), html.escape(hint))
     )
 
 
@@ -187,7 +191,7 @@ def form_page(error="", text="", account_name=""):
 <p class="sub"><strong>Paste a post, see where it came from and what it's trying to do.</strong></p>
 <p>Trace the Post scores a social media post against a published checklist of signals from documented influence operations: the language it uses, the outlets it links to, whether its wording matches a known operation, how new its account and linked domains are, and the manipulation techniques inside it — loaded framing, unsourced claims, impersonation, fake personas. It also pulls the checkable claims out of the post and looks each one up against published fact-checkers, so you can see what the sources say about whether the content is true. Any verdict shown comes from the fact-checker, with a link — never from the app. You get two clear scores, origin and manipulation, with every signal that fired listed right beside them. No black box, no flat verdict: the evidence is there for you to judge.</p>
 <h2>How it checks a post</h2>
-<p>You paste the post text — that's it. The app reads what language it's in, pulls every link out of the text and checks the domains against a list of known state-media outlets, looks up how recently those domains were registered, and checks the account name against known official accounts — embassies and state-media outlets. It also scans for loaded wording, and it pulls out the checkable claims — numbers, dates, quotes, who-said-what — and looks each one up against published fact-checkers. When the post is a picture — a screenshot, a meme, a photo with words on it — upload the screenshot instead and the app reads the words out of it and scores those. What it can't work out on its own, it asks you — at most three quick questions, all optional. Every score comes from the signals that fired, and the report shows each one and how it was checked.</p>
+<p>You paste the post text — that's it. The app reads what language it's in, pulls every link out of the text and checks the domains against a list of known state-media outlets, looks up how recently those domains were registered, and checks the account name against known official accounts — embassies and state-media outlets. It also scans for loaded wording — two or more loaded words count as loaded framing — and it pulls out the most checkable claims — numbers, dates, quotes, who-said-what — and looks each one up against published fact-checkers. When the post is a picture — a screenshot, a meme, a photo with words on it — upload the screenshot instead and the app reads the words out of it and scores those. What it can't work out on its own, it asks you — at most three quick questions, all optional. Every score comes from the signals that fired, and the report shows each one and how it was checked.</p>
 <h2>Check a post</h2>
 %s
 <form method="post" action="/analyze" enctype="multipart/form-data">
@@ -297,10 +301,18 @@ def _auto_summary_html(post, result):
                     result["layer_b_label"], result["layer_b_total"]))
     preflag = result.get("auto", {}).get("b1_preflag", [])
     if preflag:
-        lines.append("<p>The app spotted loaded wording in the text: "
-                     "<strong>%s</strong>. That alone does not count — "
-                     "the question below asks you to confirm it.</p>"
-                     % html.escape(", ".join(preflag)))
+        if "B1" in result.get("fired", {}):
+            lines.append("<p>The app spotted loaded wording in the text: "
+                         "<strong>%s</strong>. Two or more distinct "
+                         "matches count as loaded framing, so B1 is already "
+                         "counted — the question below is ticked, and you "
+                         "can untick it if you disagree.</p>"
+                         % html.escape(", ".join(preflag)))
+        else:
+            lines.append("<p>The app spotted loaded wording in the text: "
+                         "<strong>%s</strong>. One match alone does not "
+                         "count — the question below asks you to confirm "
+                         "it.</p>" % html.escape(", ".join(preflag)))
     for note in result.get("notes", []):
         lines.append("<p class=\"small\">Note: %s</p>" % html.escape(note))
     lines.append("</div>")
@@ -336,15 +348,31 @@ def check_page(post, result, links, ocr_text="", ocr_error=None):
             '<textarea name="ocr_text">%s</textarea>' % html.escape(ocr_text))
     b1_block = ""
     preflag = result.get("auto", {}).get("b1_preflag", [])
+    b1_auto = "B1" in result.get("fired", {})
     if preflag:
-        b1_block = _confirm_block(
-            "B1",
-            "Does the post use fear, outrage, or us-vs-them language to "
-            "provoke a reaction rather than inform?",
-            "The app found these loaded words in the text: %s. Only tick "
-            "this if the framing is meant to provoke rather than inform — "
-            "a formal accusation without loaded wording does not count."
-            % ", ".join(preflag))
+        if b1_auto:
+            b1_block = _confirm_block(
+                "B1",
+                "Does the post use fear, outrage, or us-vs-them language to "
+                "provoke a reaction rather than inform?",
+                "The app found these loaded words in the text: %s. Two or "
+                "more distinct matches count as loaded framing, so this is "
+                "already ticked — untick it if you think the framing is "
+                "not loaded."
+                % ", ".join(preflag),
+                checked=True)
+            # Tells the report step the box was pre-ticked by an auto-fire,
+            # so an untick is an override, not a shrug.
+            b1_block += '<input type="hidden" name="b1_auto" value="yes">'
+        else:
+            b1_block = _confirm_block(
+                "B1",
+                "Does the post use fear, outrage, or us-vs-them language to "
+                "provoke a reaction rather than inform?",
+                "The app found these loaded words in the text: %s. Only tick "
+                "this if the framing is meant to provoke rather than inform — "
+                "a formal accusation without loaded wording does not count."
+                % ", ".join(preflag))
     a5_block = _confirm_block(*A5_ADVANCED)
     account = post.get("account", {}) or {}
     hidden = """
@@ -528,7 +556,7 @@ def _final_post(form):
     pasted = form.get("text") or ""
     ocr_text = (form.get("ocr_text") or "").strip()
     parts = [p for p in (pasted.strip(), ocr_text) if p]
-    return {
+    post = {
         "text": "\n".join(parts),
         "pasted_text": pasted,
         "ocr_text": ocr_text,
@@ -543,6 +571,13 @@ def _final_post(form):
         "account": account,
         "manual": _manual_from_confirms(form, account),
     }
+    # B1 override: the step-2 page pre-ticks the loaded-wording box when
+    # the app auto-fired B1 (two or more distinct loaded words). If the
+    # reader unticked it, that is a deliberate override — the engine
+    # must not auto-fire B1 again on the final scoring.
+    if form.get("b1_auto") == "yes" and form.get("c_B1") != "yes":
+        post["b1_override"] = True
+    return post
 
 
 def _sniff_image_type(data):
