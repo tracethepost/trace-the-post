@@ -13,26 +13,49 @@ Two separate scores, per layer:
 Thresholds (unchanged since v2): 0-2 Low, 3-5 Medium, 6+ High, per layer.
 Generic account signals (C1-C3) fold into Layer A only, capped at 4 points.
 
+What the engine decides on its own (Dec 6, 2026 rebuild — the "front
+door" now works from the pasted post text, not a questionnaire):
+  - URL extraction: every link in the pasted text is pulled out
+    automatically and run through the A4 state-media match.
+  - Language: A1 (Cyrillic / Russian) and A2 (CJK / Chinese) from the
+    text itself.
+  - A7 known accounts: the account name is checked against a small
+    curated list of official accounts (embassies and state-media outlets).
+    A match fires A7 — but never on a non-match, and never on the same
+    fact as an A4 link (an outlet account linking to its own outlet is
+    one fact, so A7 stays silent and a note says so).
+  - Domain age (A8): registration dates can be looked up live via RDAP
+    (https://rdap.org, stdlib urllib, ~5s timeout). A lookup that fails
+    or times out is "not verifiable", never a guess.
+  - B1 loaded wording is PRE-FLAGGED only: a small curated word list is
+    scanned, matched words are shown, and B1 fires only if the user
+    confirms — the engine never fires B1 on its own.
+  - A5 (verbatim wording match) stays a manual confirm: there is no
+    corpus to match against automatically.
+
 What the engine does NOT do (by design, per the v4 notes):
   - It does not prove origin or intent. Nothing here proves anything; the
     report lists which signals fired and lets the reader judge.
   - It does not look up IP addresses (platforms don't expose them).
-  - It does not scrape. In the real tool it works on links the user pastes
-    in, plus values the user confirms.
+  - It does not scrape, and it never fetches a post URL. It works on the
+    text the user pastes in, plus values the user confirms.
   - A5 (verbatim wording match) is a manual input: the caller must have
     compared the text against published operation-report wording and applies
     the hand-test held-out rule (a match counts only against a source other
     than the post's own source). Sharing a phrase, slogan, or narrative
     theme does NOT fire A5.
-  - B1-B6 are manual inputs: they need reading the post and, for B2/B5,
-    checking claims and media against outside sources.
+  - B2/B3/B4/B5/B6 are manual inputs: they need reading the post and, for
+    B2/B5, checking claims and media against outside sources.
 
 Input schema (JSON) — see README.md and the --example flag.
 Output: fired signals with points and reasons, Layer A / Layer B totals
 and labels, C contribution, not-checkable notes, and the v4-style report
 text (Layer B first, Layer A as supporting context, never a flat yes/no).
+The report ends with "How this was checked" — a plain-language account
+of every check the engine ran, so each conclusion is traceable to a check
+the reader can read about right there.
 
-Status: test version, Nov 30, 2026. UNVALIDATED against the 40 hand-scored
+Status: test version, Dec 6, 2026. UNVALIDATED against the 40 hand-scored
 posts — the test dataset build was stopped Nov 30, 2026, so the engine has
 only logic tests (see test_trace_the_post.py), not a validation run.
 Known limits carried over from v4: A8 is a candidate (one documented fire);
@@ -45,6 +68,8 @@ import argparse
 import json
 import re
 import sys
+import urllib.error
+import urllib.request
 from datetime import date
 
 # ---------------------------------------------------------------------------
@@ -118,6 +143,219 @@ A7_ACCOUNT_TYPES = {"embassy", "state_media_outlet", "government_official"}
 C3_TINY_FOLLOWERS = 20
 C3_HUGE_FOLLOWING = 100
 C3_FOLLOWING_RATIO = 5
+
+
+# ---------------------------------------------------------------------------
+# Automatic extraction from the pasted text (Dec 6, 2026 front-door rebuild)
+# ---------------------------------------------------------------------------
+
+# Common top-level domains accepted for bare-domain extraction (a bare
+# "word.tld" in pasted text only counts as a link when the TLD is one of
+# these — this keeps "report.pdf" or "version 2.0" from becoming links).
+# Full http(s):// URLs are always extracted, whatever their TLD.
+_COMMON_TLDS = {
+    "com", "org", "net", "io", "co", "me", "info", "news", "media", "tv",
+    "ru", "by", "cn", "ir", "ua", "kz", "am", "ge", "az", "tr", "sa",
+    "eg", "in", "pk", "uk", "us", "de", "fr", "es", "it", "nl", "be",
+    "ch", "at", "pl", "au", "ca", "br", "mx", "za", "ng", "ke",
+}
+
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![\w@/-])(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.([a-z]{2,}))"
+    r"(?:/[^\s\"'<>]*)?",
+    re.IGNORECASE)
+
+
+def extract_urls(text):
+    """Pull every linked domain out of pasted post text.
+
+    Returns a list of normalized domains, in order, deduplicated. Full
+    http(s):// URLs are always taken; bare domains count only when they
+    start with www. or their TLD is in _COMMON_TLDS (so "report.pdf"
+    is not a link). Email addresses are excluded (a domain preceded by
+    "@" is not a link). Platform domains are NOT excluded here — A4/A8
+    apply their own rules to them.
+    """
+    found = []
+    seen = set()
+
+    def _add(domain):
+        d = _normalize_domain(domain)
+        if d and d not in seen:
+            seen.add(d)
+            found.append(d)
+
+    for m in _URL_RE.finditer(text or ""):
+        _add(m.group(0))
+    for m in _BARE_DOMAIN_RE.finditer(text or ""):
+        domain, tld = m.group(1), m.group(2).lower()
+        if m.group(0).lower().startswith("www.") or tld in _COMMON_TLDS:
+            _add(domain)
+    return found
+
+
+# B1 loaded-framing pre-flag: a small curated list of loaded words and
+# phrases. A match NEVER fires B1 — it only shows the matched words and
+# asks the user to confirm. The list is deliberately narrow: words that
+# are loaded when aimed at people or groups, not ordinary reporting
+# words. ("Criminal", "terrorist", "invasion" and the like are left out —
+# they can be factual in real reporting.)
+LOADED_WORDS = [
+    "traitor", "treason", "scum", "evil", "disgusting",
+    "despicable", "hoax", "scam", "liar", "brainwashed",
+    "sheeple", "wake up", "they don't want you to know", "rigged",
+    "invader", "disgrace", "shameful", "pathetic", "sickening",
+    "outrageous", "enemy of the people", "fake news", "deep state",
+    "globalist", "corrupt",
+]
+
+# Singular entries only; the pattern allows an optional trailing "s"
+# ("traitor" matches "traitor" and "traitors").
+_LOADED_RES = [
+    (word, re.compile(r"\b" + re.escape(word) + r"s?\b", re.IGNORECASE))
+    for word in LOADED_WORDS
+]
+
+
+def detect_b1_preflag(text):
+    """Scan for loaded wording. Returns the matched words, in order of
+    first appearance. A non-empty list is a PRE-FLAG only — it never
+    fires B1. B1 fires only when the user confirms the framing is
+    designed to provoke rather than inform."""
+    matched = []
+    for word, pattern in _LOADED_RES:
+        if pattern.search(text or "") and word not in matched:
+            matched.append(word)
+    return matched
+
+
+# Known official accounts for A7 auto-match. Keys are the outlet as it
+# appears in an account name; values are (account type, domains that
+# identify the outlet). An embassy match is a word in the name; an outlet
+# match is the outlet's name as a whole word/phrase in the name.
+# Government officials have no reliable name pattern, so they are not
+# auto-matched — they stay a manual input.
+KNOWN_STATE_OUTLETS = {
+    "rt": ("state_media_outlet", {"rt.com"}),
+    "sputnik": ("state_media_outlet", {"sputniknews.com", "sputnik.by"}),
+    "xinhua": ("state_media_outlet", {"xinhuanet.com", "news.cn"}),
+    "cgtn": ("state_media_outlet", {"cgtn.com"}),
+    "press tv": ("state_media_outlet", {"presstv.ir"}),
+    "presstv": ("state_media_outlet", {"presstv.ir"}),
+    "tass": ("state_media_outlet", {"tass.com", "tass.ru"}),
+    "ria novosti": ("state_media_outlet", {"ria.ru"}),
+    "ria": ("state_media_outlet", {"ria.ru"}),
+    "global times": ("state_media_outlet", {"globaltimes.cn"}),
+    "globaltimes": ("state_media_outlet", {"globaltimes.cn"}),
+    "people's daily": ("state_media_outlet", {"people.com.cn"}),
+    "peoples daily": ("state_media_outlet", {"people.com.cn"}),
+    "people daily": ("state_media_outlet", {"people.com.cn"}),
+    "cctv": ("state_media_outlet", {"cctv.com"}),
+    "china daily": ("state_media_outlet", {"chinadaily.com.cn"}),
+    "tasnim": ("state_media_outlet", {"tasnimnews.com"}),
+    "mehr": ("state_media_outlet", {"mehrnews.com"}),
+    "al jazeera": ("state_media_outlet", {"aljazeera.com"}),
+    "aljazeera": ("state_media_outlet", {"aljazeera.com"}),
+    "trt world": ("state_media_outlet", {"trtworld.com"}),
+    "trtworld": ("state_media_outlet", {"trtworld.com"}),
+}
+
+
+def _normalize_account_name(name):
+    """Lowercase, strip a leading @, split camelCase, collapse
+    punctuation to spaces. "RussianEmbassy" -> "russian embassy"."""
+    n = (name or "").strip().lstrip("@")
+    n = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", n)
+    n = n.lower()
+    n = re.sub(r"[^a-z0-9']+", " ", n)
+    return re.sub(r"\s+", " ", n).strip()
+
+
+def detect_a7_auto(account_name):
+    """Match an account name against known official accounts.
+
+    Returns (account_type, outlet_key, evidence) or None. "embassy"
+    matches as a whole word in the name; outlets match as a whole
+    word/phrase. Never fires on a non-match — an unmatched name is
+    simply not identified, and the report says so.
+    """
+    normalized = _normalize_account_name(account_name)
+    if not normalized:
+        return None
+    if re.search(r"\bembassy\b", normalized):
+        return ("embassy", None,
+                "account name contains 'embassy' (%s)" % (account_name or "").strip())
+    for outlet, (account_type, _domains) in KNOWN_STATE_OUTLETS.items():
+        if re.search(r"\b" + re.escape(outlet) + r"\b", normalized):
+            return (account_type, outlet,
+                    "account name matches state-media outlet %s (%s)"
+                    % (outlet, (account_name or "").strip()))
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Domain-age lookup via RDAP (public registry data, stdlib only)
+# ---------------------------------------------------------------------------
+
+RDAP_TIMEOUT_SECONDS = 5
+RDAP_MAX_LOOKUPS_PER_POST = 5
+
+
+def rdap_registration_date(domain, urlopen=None):
+    """Look up a domain's registration date via RDAP (https://rdap.org).
+
+    Returns the registration date as an ISO "YYYY-MM-DD" string, or None
+    when the date cannot be found (domain not registered, no RDAP record,
+    lookup failed, or timed out). Never guesses. `urlopen` is injectable
+    for tests; defaults to urllib.request.urlopen.
+    """
+    opener = urlopen or urllib.request.urlopen
+    url = "https://rdap.org/domain/%s" % _normalize_domain(domain)
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "TraceThePost/1.0"})
+        with opener(request, timeout=RDAP_TIMEOUT_SECONDS) as response:
+            data = json.load(response)
+    except Exception:
+        return None
+    try:
+        for event in data.get("events", []) or []:
+            if event.get("eventAction") == "registration":
+                return str(event.get("eventDate", ""))[:10] or None
+    except (AttributeError, TypeError):
+        return None
+    return None
+
+
+def enrich_links_with_rdap(links, post_date, lookup=None):
+    """Fill in missing registration dates on a link list via RDAP.
+
+    Links that already have a date are untouched. Links with no date get
+    one RDAP lookup each (at most RDAP_MAX_LOOKUPS_PER_POST per post, and
+    only when a post date is given — without it, a domain's age cannot
+    be scored anyway). A failed lookup leaves the date as None, which
+    detect_a8 reports as "not verifiable", never a guess. Returns the
+    (new) link list. `lookup` is an injectable rdap_registration_date
+    for tests; defaults to the live one.
+    """
+    lookup = lookup or rdap_registration_date
+    enriched = []
+    lookups_done = 0
+    for link in links or []:
+        if isinstance(link, str):
+            link = {"domain": link, "registered": None}
+        else:
+            link = dict(link)
+        domain = _normalize_domain(link.get("domain", ""))
+        if (not link.get("registered") and domain
+                and domain not in PLATFORM_DOMAINS
+                and post_date and lookups_done < RDAP_MAX_LOOKUPS_PER_POST):
+            lookups_done += 1
+            found = lookup(domain)
+            if found:
+                link["registered"] = found
+        enriched.append(link)
+    return enriched
 
 
 def _normalize_domain(domain):
@@ -283,19 +521,56 @@ SIGNAL_DESCRIPTIONS = {
 }
 
 
-def score_post(post):
-    """Score one post (dict in the input schema). Returns a result dict."""
+def score_post(post, resolve_dates=False, rdap_lookup=None):
+    """Score one post (dict in the input schema). Returns a result dict.
+
+    Automatic from the pasted text: URL extraction (links in the text
+    are merged with any supplied links), A1/A2 language, A4 state-media
+    links, A7 known-account match, B1 loaded-wording pre-flag (never a
+    fire on its own). When resolve_dates is True, missing domain
+    registration dates are looked up via RDAP first (see
+    enrich_links_with_rdap); a failed lookup stays "not verifiable".
+    """
     text = post.get("text", "")
     bio = post.get("bio", "")
     original_language = post.get("original_language", "en")
-    links = post.get("links", [])
     post_date = post.get("post_date")
     account = post.get("account", {}) or {}
     manual = post.get("manual", {}) or {}
 
+    # Links: supplied links plus every domain pulled out of the pasted
+    # text (deduplicated by normalized domain; supplied entries win,
+    # so a caller-supplied registration date is kept).
+    links = []
+    seen_domains = set()
+    for link in post.get("links", []) or []:
+        if isinstance(link, str):
+            link = {"domain": link, "registered": None}
+        else:
+            link = dict(link)
+        d = _normalize_domain(link.get("domain", ""))
+        if d and d not in seen_domains:
+            seen_domains.add(d)
+            links.append(link)
+    extracted_domains = extract_urls(text)
+    for d in extracted_domains:
+        if d not in seen_domains:
+            seen_domains.add(d)
+            links.append({"domain": d, "registered": None})
+
+    if resolve_dates:
+        links = enrich_links_with_rdap(links, post_date, lookup=rdap_lookup)
+
     fired = {}          # code -> {"points": n, "reason": str}
     not_checkable = []  # codes whose inputs were missing
     notes = []          # warnings / rule applications
+    auto = {            # what the engine checked on its own (for the
+                        # "How this was checked" section of the report)
+        "extracted_domains": extracted_domains,
+        "a7_auto": None,
+        "b1_preflag": [],
+        "rdap_lookups": resolve_dates,
+    }
 
     def add(code, reason):
         fired[code] = {"points": POINTS[code], "reason": reason}
@@ -330,8 +605,25 @@ def score_post(post):
     # the only state connection is that the content is from a state-media
     # outlet (e.g. a Sputnik article shared by an undocumented account),
     # A4 captures it and A7 does not fire.
+    #
+    # Two ways in: (1) manual — the caller says the account is an
+    # identified official account and confirms the fact is distinct;
+    # (2) automatic — the account NAME matches a known official account
+    # (embassy, or a state-media outlet in KNOWN_STATE_OUTLETS). An
+    # embassy match is always distinct from a link. An outlet match is
+    # distinct only when no A4 link points to that same outlet — an
+    # outlet account linking to its own outlet is one fact, so A7 stays
+    # silent and a note says so. A non-match never fires A7.
     a7_entry = manual.get("A7", {}) or {}
     account_type = (account.get("type") or "").lower()
+    auto_match = detect_a7_auto(account.get("name"))
+    if auto_match:
+        auto["a7_auto"] = {
+            "type": auto_match[0], "outlet": auto_match[1],
+            "evidence": auto_match[2],
+        }
+
+    manual_candidate = None
     if a7_entry.get("fired"):
         if account_type not in A7_ACCOUNT_TYPES:
             notes.append("A7 claimed but account type '%s' is not an embassy, "
@@ -341,9 +633,42 @@ def score_post(post):
             notes.append("A7 claimed but the account fact was not marked distinct "
                          "from any link — A7 not fired (one fact cannot fire both A4 and A7)")
         else:
-            add("A7", a7_entry.get("evidence", "") or SIGNAL_DESCRIPTIONS["A7"])
+            manual_candidate = (account_type,
+                                a7_entry.get("evidence", "") or SIGNAL_DESCRIPTIONS["A7"])
+
+    auto_candidate = None
+    if auto_match:
+        auto_candidate = (auto_match[0], auto_match[2])
+
+    candidate = manual_candidate or auto_candidate
+    if candidate:
+        cand_type, cand_evidence = candidate
+        if cand_type == "embassy":
+            add("A7", cand_evidence)
+        elif cand_type == "state_media_outlet":
+            outlet = auto_match[1] if auto_match else None
+            if outlet:
+                outlet_domains = KNOWN_STATE_OUTLETS[outlet][1]
+                if any(_domain_matches(d, od) for d in matched for od in outlet_domains):
+                    notes.append("A7 matched account name (%s) but the only "
+                                 "state connection is the same outlet as the "
+                                 "link (A4) — one fact cannot fire both A4 "
+                                 "and A7, so A7 did not fire" % cand_evidence)
+                else:
+                    add("A7", cand_evidence)
+            else:
+                add("A7", cand_evidence)
+        else:  # government_official
+            add("A7", cand_evidence)
 
     # --- Layer B: manual signals ---
+    # B1 pre-flag: loaded wording in the text is flagged for the user to
+    # confirm — it never fires B1 on its own.
+    b1_words = detect_b1_preflag(text)
+    auto["b1_preflag"] = b1_words
+    if b1_words and not manual.get("B1", {}).get("fired"):
+        notes.append("B1 pre-flag: loaded wording found (%s) — B1 fires only "
+                     "if confirmed; not counted" % ", ".join(b1_words))
     for code in ("B1", "B2", "B3", "B4", "B5", "B6"):
         entry = manual.get(code, {}) or {}
         if entry.get("fired"):
@@ -395,7 +720,135 @@ def score_post(post):
         "layer_b_label": label(b_total),
         "not_checkable": sorted(set(not_checkable)),
         "notes": notes,
+        "links": links,
+        "auto": auto,
     }
+
+
+def build_how_checked(post, result):
+    """Plain-language account of how the report was reached.
+
+    Every conclusion on the report traces back to a check listed here:
+    what the app looked at, what each check looks for, and what it
+    found. Written in ordinary words — no black box. Checks the app
+    cannot do from the pasted text alone are named as not checked,
+    not silently skipped.
+    """
+    text = post.get("text", "") or ""
+    account = post.get("account", {}) or {}
+    manual = post.get("manual", {}) or {}
+    auto = result.get("auto", {}) or {}
+    links = result.get("links", []) or []
+    lines = []
+    lines.append("HOW THIS WAS CHECKED")
+    lines.append("You pasted the post text (%d characters)%s."
+                 % (len(text),
+                    (" and the account name '%s'" % account.get("name"))
+                    if account.get("name") else ""))
+    if post.get("post_url"):
+        lines.append("The post link you gave (%s) was kept for reference "
+                     "only — the app never opened it." % post["post_url"])
+    lines.append("")
+    lines.append("What the app looked at, and what each check looks for:")
+    lines.append("  - Language: the app reads the text itself for Russian "
+                 "(Cyrillic letters) and Chinese characters, and uses the "
+                 "language the post was written in. %s"
+                 % ("It found: %s." % "; ".join(
+                     [result["fired"][c]["reason"] for c in ("A1", "A2")
+                      if c in result["fired"]])
+                     if any(c in result["fired"] for c in ("A1", "A2"))
+                     else "Neither was found in this post."))
+    if links:
+        lines.append("  - Links: the app pulled %d link(s) out of the text "
+                     "(%s) and checked each domain against a list of known "
+                     "state-media outlets (RT, Sputnik, Xinhua, CGTN, "
+                     "Press TV, TASS, RIA, and equivalents). %s"
+                     % (len(links), ", ".join(
+                         _normalize_domain(l.get("domain", "")) for l in links),
+                         ("It matched: %s." % result["fired"]["A4"]["reason"])
+                         if "A4" in result["fired"]
+                         else "None of them is on the list."))
+    else:
+        lines.append("  - Links: no links were found in the pasted text, so "
+                     "there was nothing to check against the state-media list.")
+    rdap_dates = [l for l in links
+                  if l.get("registered") and _normalize_domain(l.get("domain", "")) not in PLATFORM_DOMAINS]
+    if rdap_dates:
+        lines.append("  - Domain age: the app looked up when each linked "
+                     "domain was registered (public RDAP registry data) and "
+                     "compared it with the post date. %s"
+                     % ("It found: %s." % result["fired"]["A8"]["reason"]
+                         if "A8" in result["fired"]
+                         else "No linked domain was registered under 6 months "
+                              "before the post."))
+    elif links:
+        lines.append("  - Domain age: the app could not verify when the linked "
+                     "domain(s) were registered (no date was supplied and the "
+                     "registry lookup did not return one), so this check is "
+                     "marked not verifiable — never guessed.")
+    a7_auto = auto.get("a7_auto")
+    if "A7" in result["fired"]:
+        account_line = "It matched: %s." % result["fired"]["A7"]["reason"]
+    elif a7_auto:
+        account_line = ("The name matched %s, but the post links to the same "
+                        "outlet, so that counts once (as a link) and A7 did "
+                        "not fire." % a7_auto["evidence"])
+    else:
+        account_line = ("The name did not match any known official account, "
+                        "so nothing was claimed about it.")
+    lines.append("  - Account: the app checked the account name against "
+                 "known official accounts — embassies, and state-media "
+                 "outlets such as RT, Sputnik, Xinhua, CGTN, Press TV, "
+                 "TASS, and RIA. %s" % account_line)
+    preflag = auto.get("b1_preflag", [])
+    if preflag:
+        lines.append("  - Loaded wording: the app scanned the text for a "
+                     "small list of loaded words and found: %s. Finding "
+                     "them does not count on its own — B1 fires only if "
+                     "you confirm the framing is meant to provoke rather "
+                     "than inform." % ", ".join(preflag))
+    else:
+        lines.append("  - Loaded wording: the app scanned the text for a "
+                     "small list of loaded words (such as 'traitor', "
+                     "'hoax', 'rigged') and found none of them.")
+    confirmed = [c for c in ("B2", "B3", "B6", "B1", "A5")
+                 if manual.get(c, {}).get("fired")]
+    if confirmed:
+        lines.append("  - Your answers: you confirmed %s."
+                     % ", ".join("%s (%s)" % (c, SIGNAL_DESCRIPTIONS[c])
+                                 for c in confirmed))
+    else:
+        lines.append("  - Your answers: you confirmed none of the optional "
+                     "questions, so only the automatic checks counted.")
+    lines.append("")
+    lines.append("How the scores are built: every signal that fired adds "
+                 "its points (shown beside it above). The two layers are "
+                 "scored separately — 0–2 points is Low, 3–5 is Medium, "
+                 "6 or more is High. Account signals (new account, no "
+                 "photo, tiny followers) fold into the origin score only, "
+                 "capped at 4 points. There is no single yes-or-no verdict "
+                 "— the scores come from the signals listed above, and you "
+                 "judge from there.")
+    not_checked = []
+    if not manual.get("A5", {}).get("fired"):
+        not_checked.append("A5 wording match (needs comparing the text "
+                           "against published operation-report wording — "
+                           "the app has no corpus to match against)")
+    if "A6" in result.get("not_checkable", []):
+        not_checked.append("A6 posting bursts (needs the account's posting "
+                           "history, not just this one post)")
+    not_checked.append("B4 specific decision (needs judging what choice the "
+                       "post pushes the reader toward)")
+    not_checked.append("B5 stolen or synthetic media (needs a reverse "
+                       "image search or checking where the media appeared "
+                       "first)")
+    if not manual.get("A3", {}).get("fired"):
+        not_checked.append("A3 other-language operation match (needs "
+                           "comparing the language against published "
+                           "operation reports)")
+    lines.append("What the app could not check from the pasted text alone: "
+                 "%s." % "; ".join(not_checked))
+    return "\n".join(lines)
 
 
 def build_report(post, result):
@@ -448,6 +901,8 @@ def build_report(post, result):
         lines.append("")
         for note in result["notes"]:
             lines.append("Note: %s" % note)
+    lines.append("")
+    lines.append(build_how_checked(post, result))
     return "\n".join(lines)
 
 
@@ -461,8 +916,10 @@ EXAMPLE_POST = {
     "bio": "",
     "links": [{"domain": "example.com", "registered": None}],
     "post_date": "2026-11-30",
+    "post_url": "",
     "posting_history_available": False,
     "account": {
+        "name": "",
         "type": "ordinary",
         "age_months": None,
         "has_profile_photo": None,
@@ -494,6 +951,9 @@ def main(argv=None):
                         help="Print the input JSON schema example and exit.")
     parser.add_argument("--json", action="store_true",
                         help="Also print the full result as JSON.")
+    parser.add_argument("--rdap", action="store_true",
+                        help="Look up missing domain registration dates "
+                             "via RDAP before scoring (A8).")
     parser.add_argument("--selftest", action="store_true",
                         help="Run the built-in logic tests and exit.")
     args = parser.parse_args(argv)
@@ -514,7 +974,7 @@ def main(argv=None):
 
     with open(args.input, encoding="utf-8") as fh:
         post = json.load(fh)
-    result = score_post(post)
+    result = score_post(post, resolve_dates=args.rdap)
     print(build_report(post, result))
     if args.json:
         print("")

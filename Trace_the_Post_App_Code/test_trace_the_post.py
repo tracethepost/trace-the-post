@@ -9,14 +9,19 @@ hand-scored posts: the test dataset build was stopped Nov 30, 2026.
 import unittest
 
 from trace_the_post import (
+    build_how_checked,
     build_report,
     detect_a1,
     detect_a2,
     detect_a4,
+    detect_a7_auto,
     detect_a8,
+    detect_b1_preflag,
     detect_c1,
     detect_c2,
     detect_c3,
+    enrich_links_with_rdap,
+    extract_urls,
     label,
     months_between,
     score_post,
@@ -279,6 +284,319 @@ class TestScoringAndReport(unittest.TestCase):
         report = build_report(base_post(), result)
         self.assertIn("No propaganda technique was found", report)
         self.assertIn("No origin signal fired", report)
+
+
+class TestExtractUrls(unittest.TestCase):
+    def test_full_url_extracted(self):
+        self.assertEqual(
+            extract_urls("Read more at https://www.sputnik.by/news/123"),
+            ["sputnik.by"])
+
+    def test_bare_domain_extracted(self):
+        self.assertEqual(
+            extract_urls("Source: sputnik.by and rt.com"),
+            ["sputnik.by", "rt.com"])
+
+    def test_www_bare_domain_extracted(self):
+        self.assertEqual(
+            extract_urls("See www.maineaudubon.org for details"),
+            ["maineaudubon.org"])
+
+    def test_dedupe_and_order(self):
+        self.assertEqual(
+            extract_urls("rt.com and again https://rt.com/x and rt.com"),
+            ["rt.com"])
+
+    def test_email_not_a_link(self):
+        self.assertEqual(
+            extract_urls("Write to news@example.com for more"),
+            [])
+
+    def test_file_name_not_a_link(self):
+        self.assertEqual(extract_urls("See my report.pdf for details"), [])
+
+    def test_no_urls(self):
+        self.assertEqual(extract_urls("A plain post with no links."), [])
+
+
+class TestA7Auto(unittest.TestCase):
+    def test_embassy_match(self):
+        match = detect_a7_auto("Russian Embassy in London")
+        self.assertIsNotNone(match)
+        self.assertEqual(match[0], "embassy")
+        self.assertIn("embassy", match[2])
+
+    def test_embassy_handle_with_at(self):
+        match = detect_a7_auto("@RussianEmbassy")
+        self.assertIsNotNone(match)
+        self.assertEqual(match[0], "embassy")
+
+    def test_outlet_match_rt(self):
+        match = detect_a7_auto("RT")
+        self.assertIsNotNone(match)
+        self.assertEqual(match[0], "state_media_outlet")
+        self.assertEqual(match[1], "rt")
+
+    def test_outlet_match_sputnik(self):
+        match = detect_a7_auto("Sputnik News")
+        self.assertIsNotNone(match)
+        self.assertEqual(match[1], "sputnik")
+
+    def test_outlet_match_xinhua(self):
+        match = detect_a7_auto("Xinhua News Agency")
+        self.assertIsNotNone(match)
+        self.assertEqual(match[1], "xinhua")
+
+    def test_outlet_match_cgtn(self):
+        match = detect_a7_auto("CGTN")
+        self.assertIsNotNone(match)
+        self.assertEqual(match[1], "cgtn")
+
+    def test_outlet_match_press_tv(self):
+        match = detect_a7_auto("Press TV")
+        self.assertIsNotNone(match)
+        self.assertEqual(match[1], "press tv")
+
+    def test_outlet_match_tass(self):
+        match = detect_a7_auto("TASS")
+        self.assertIsNotNone(match)
+        self.assertEqual(match[1], "tass")
+
+    def test_outlet_match_ria(self):
+        match = detect_a7_auto("RIA Novosti")
+        self.assertIsNotNone(match)
+        self.assertEqual(match[1], "ria novosti")
+
+    def test_ordinary_name_no_match(self):
+        self.assertIsNone(detect_a7_auto("Maine Audubon"))
+        self.assertIsNone(detect_a7_auto("John Smith"))
+        self.assertIsNone(detect_a7_auto(""))
+
+    def test_no_false_match_inside_word(self):
+        # "Art Daily" contains "rt" as letters, not as a word.
+        self.assertIsNone(detect_a7_auto("Art Daily"))
+        self.assertIsNone(detect_a7_auto("Heartland News"))
+
+
+class TestA7AutoScoring(unittest.TestCase):
+    def test_embassy_name_fires_a7(self):
+        post = base_post(account={"name": "Russian Embassy in London"})
+        result = score_post(post)
+        self.assertIn("A7", result["fired"])
+        self.assertEqual(result["layer_a_total"], 3)
+
+    def test_outlet_name_fires_a7(self):
+        post = base_post(account={"name": "RT"})
+        result = score_post(post)
+        self.assertIn("A7", result["fired"])
+
+    def test_outlet_name_plus_own_link_suppresses_a7(self):
+        # One fact cannot fire both A4 and A7: an RT account linking to
+        # rt.com is the same outlet on both sides.
+        post = base_post(
+            text="Read this: https://rt.com/news",
+            account={"name": "RT"})
+        result = score_post(post)
+        self.assertIn("A4", result["fired"])
+        self.assertNotIn("A7", result["fired"])
+        self.assertTrue(any("A7" in n and "one fact" in n
+                            for n in result["notes"]))
+
+    def test_embassy_name_plus_state_media_link_fires_both(self):
+        # Two distinct facts: the embassy account, and the link.
+        post = base_post(
+            text="Read this: https://rt.com/news",
+            account={"name": "Russian Embassy in London"})
+        result = score_post(post)
+        self.assertIn("A4", result["fired"])
+        self.assertIn("A7", result["fired"])
+        self.assertEqual(result["layer_a_total"], 6)
+
+    def test_outlet_name_plus_other_outlet_link_fires_both(self):
+        post = base_post(
+            text="Read this: https://sputnik.by/news",
+            account={"name": "RT"})
+        result = score_post(post)
+        self.assertIn("A4", result["fired"])
+        self.assertIn("A7", result["fired"])
+
+
+class TestRdap(unittest.TestCase):
+    def _stub_response(self, payload):
+        import io
+        import trace_the_post as engine
+
+        class _Resp:
+            def __enter__(self):
+                return io.StringIO(payload)
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            return _Resp()
+
+        return engine, fake_urlopen
+
+    def test_rdap_returns_registration_date(self):
+        import trace_the_post as engine
+        _, fake = self._stub_response(
+            '{"events": [{"eventAction": "registration", '
+            '"eventDate": "2024-08-20T00:00:00Z"}]}')
+        self.assertEqual(
+            engine.rdap_registration_date("example.test", urlopen=fake),
+            "2024-08-20")
+
+    def test_rdap_no_registration_event(self):
+        import trace_the_post as engine
+        _, fake = self._stub_response('{"events": []}')
+        self.assertIsNone(
+            engine.rdap_registration_date("example.test", urlopen=fake))
+
+    def test_rdap_failure_is_none(self):
+        import trace_the_post as engine
+        import urllib.error
+
+        def failing(request, timeout=None):
+            raise urllib.error.URLError("no network")
+
+        self.assertIsNone(
+            engine.rdap_registration_date("example.test", urlopen=failing))
+
+    def test_rdap_bad_json_is_none(self):
+        import trace_the_post as engine
+        _, fake = self._stub_response('not json at all')
+        self.assertIsNone(
+            engine.rdap_registration_date("example.test", urlopen=fake))
+
+    def test_enrich_fills_missing_dates(self):
+        links = enrich_links_with_rdap(
+            [{"domain": "new-outlet.test", "registered": None}],
+            "2026-11-30",
+            lookup=lambda d: "2026-10-01")
+        self.assertEqual(links[0]["registered"], "2026-10-01")
+
+    def test_enrich_keeps_supplied_dates(self):
+        links = enrich_links_with_rdap(
+            [{"domain": "old.test", "registered": "2010-01-01"}],
+            "2026-11-30",
+            lookup=lambda d: "2026-10-01")
+        self.assertEqual(links[0]["registered"], "2010-01-01")
+
+    def test_enrich_failed_lookup_stays_none(self):
+        links = enrich_links_with_rdap(
+            [{"domain": "unknown.test", "registered": None}],
+            "2026-11-30",
+            lookup=lambda d: None)
+        self.assertIsNone(links[0]["registered"])
+
+    def test_enrich_skips_platform_domains(self):
+        links = enrich_links_with_rdap(
+            [{"domain": "facebook.com", "registered": None}],
+            "2026-11-30",
+            lookup=lambda d: "2026-10-01")
+        self.assertIsNone(links[0]["registered"])
+
+    def test_enrich_needs_post_date(self):
+        links = enrich_links_with_rdap(
+            [{"domain": "new-outlet.test", "registered": None}],
+            None,
+            lookup=lambda d: "2026-10-01")
+        self.assertIsNone(links[0]["registered"])
+
+    def test_a8_fires_from_rdap_date(self):
+        post = base_post(
+            text="See new-outlet.com for the story",
+            post_date="2026-11-30")
+        result = score_post(post, resolve_dates=True,
+                            rdap_lookup=lambda d: "2026-10-01")
+        self.assertIn("A8", result["fired"])
+        self.assertEqual(result["layer_a_total"], 2)
+
+    def test_a8_not_verifiable_when_rdap_fails(self):
+        post = base_post(
+            text="See unknown-news.com for the story",
+            post_date="2026-11-30")
+        result = score_post(post, resolve_dates=True,
+                            rdap_lookup=lambda d: None)
+        self.assertNotIn("A8", result["fired"])
+        self.assertTrue(any("not verifiable" in n
+                            for n in result["notes"]))
+
+
+class TestB1Preflag(unittest.TestCase):
+    def test_loaded_words_found(self):
+        words = detect_b1_preflag("This is a total hoax, wake up, traitors!")
+        self.assertIn("hoax", words)
+        self.assertIn("wake up", words)
+        self.assertIn("traitor", words)
+
+    def test_case_insensitive(self):
+        words = detect_b1_preflag("RIGGED and a SCAM")
+        self.assertIn("rigged", words)
+        self.assertIn("scam", words)
+
+    def test_ordinary_text_no_match(self):
+        self.assertEqual(
+            detect_b1_preflag("The library book sale is on Saturday."),
+            [])
+
+    def test_preflag_never_fires_b1(self):
+        post = base_post(text="This is a total hoax, wake up!")
+        result = score_post(post)
+        self.assertNotIn("B1", result["fired"])
+        self.assertEqual(result["layer_b_total"], 0)
+        self.assertIn("hoax", result["auto"]["b1_preflag"])
+        self.assertTrue(any("pre-flag" in n for n in result["notes"]))
+
+    def test_confirmed_b1_fires(self):
+        post = base_post(
+            text="This is a total hoax, wake up!",
+            manual={"B1": {"fired": True, "evidence": "confirmed loaded framing"}})
+        result = score_post(post)
+        self.assertIn("B1", result["fired"])
+        self.assertEqual(result["layer_b_total"], 3)
+
+
+class TestAutoIntegration(unittest.TestCase):
+    def test_text_link_fires_a4_without_supplied_links(self):
+        post = base_post(
+            text="Breaking: https://sputnik.by/news/story")
+        result = score_post(post)
+        self.assertIn("A4", result["fired"])
+        self.assertEqual(result["layer_a_total"], 3)
+        self.assertIn("sputnik.by", result["auto"]["extracted_domains"])
+
+    def test_plain_text_no_false_fires(self):
+        post = base_post(
+            text="The library book sale is on Saturday, 10am to 2pm.")
+        result = score_post(post)
+        self.assertEqual(result["layer_a_total"], 0)
+        self.assertEqual(result["layer_b_total"], 0)
+        self.assertEqual(result["auto"]["extracted_domains"], [])
+
+
+class TestHowChecked(unittest.TestCase):
+    def test_how_checked_names_the_checks(self):
+        post = base_post(
+            text="Read https://sputnik.by/news — a total hoax!",
+            account={"name": "RT"})
+        result = score_post(post)
+        checked = build_how_checked(post, result)
+        self.assertIn("sputnik.by", checked)
+        self.assertIn("RT", checked)
+        self.assertIn("hoax", checked)
+        self.assertIn("0–2 points is Low", checked)
+        self.assertIn("What the app could not check", checked)
+
+    def test_how_checked_in_report(self):
+        result = score_post(base_post())
+        report = build_report(base_post(), result)
+        self.assertIn("HOW THIS WAS CHECKED", report)
+        self.assertNotIn("flat yes", report.lower())
+        self.assertLess(report.index("PROPAGANDA"), report.index("ORIGIN"))
+        self.assertLess(report.index("ORIGIN"),
+                        report.index("HOW THIS WAS CHECKED"))
 
 
 if __name__ == "__main__":
