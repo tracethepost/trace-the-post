@@ -47,6 +47,15 @@ Design notes (from the v4 checklist, and from Mandy's Dec 6 direction):
     with "How this was checked" — a plain-language account of every
     check, so each conclusion is traceable to a check the reader can
     read about right there.
+  - Fact-checking (Dec 7, 2026): the report also pulls the checkable
+    claims out of the post and looks each one up against published
+    fact-checkers (Google Fact Check Tools API, key from the
+    FACTCHECK_API_KEY environment variable). Any verdict shown comes
+    from the named fact-checker, with a link — the app never calls a
+    post true or false on its own. No match means "no fact-check
+    found", and without a key the report lists the claims with a
+    one-click search link for each one. The check runs on the final
+    report text, so it covers words read out of a screenshot too.
   - Nothing here proves origin or intent. The report lists which signals
     fired and lets the reader judge.
 """
@@ -60,6 +69,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from trace_the_post import (
     build_how_checked,
     build_report,
+    check_claims,
+    factcheck_api_key,
     ocr_extract_text,
     prepare_image_for_ocr,
     score_post,
@@ -174,9 +185,9 @@ def form_page(error="", text="", account_name=""):
 <style>%s</style></head><body>
 <h1>Trace the Post</h1>
 <p class="sub"><strong>Paste a post, see where it came from and what it's trying to do.</strong></p>
-<p>Trace the Post scores a social media post against a published checklist of signals from documented influence operations: the language it uses, the outlets it links to, whether its wording matches a known operation, how new its account and linked domains are, and the manipulation techniques inside it — loaded framing, unsourced claims, impersonation, fake personas. You get two clear scores, origin and manipulation, with every signal that fired listed right beside them. No black box, no flat verdict: the evidence is there for you to judge.</p>
+<p>Trace the Post scores a social media post against a published checklist of signals from documented influence operations: the language it uses, the outlets it links to, whether its wording matches a known operation, how new its account and linked domains are, and the manipulation techniques inside it — loaded framing, unsourced claims, impersonation, fake personas. It also pulls the checkable claims out of the post and looks each one up against published fact-checkers, so you can see what the sources say about whether the content is true. Any verdict shown comes from the fact-checker, with a link — never from the app. You get two clear scores, origin and manipulation, with every signal that fired listed right beside them. No black box, no flat verdict: the evidence is there for you to judge.</p>
 <h2>How it checks a post</h2>
-<p>You paste the post text — that's it. The app reads what language it's in, pulls every link out of the text and checks the domains against a list of known state-media outlets, looks up how recently those domains were registered, and checks the account name against known official accounts — embassies and state-media outlets. It also scans for loaded wording. When the post is a picture — a screenshot, a meme, a photo with words on it — upload the screenshot instead and the app reads the words out of it and scores those. What it can't work out on its own, it asks you — at most three quick questions, all optional. Every score comes from the signals that fired, and the report shows each one and how it was checked.</p>
+<p>You paste the post text — that's it. The app reads what language it's in, pulls every link out of the text and checks the domains against a list of known state-media outlets, looks up how recently those domains were registered, and checks the account name against known official accounts — embassies and state-media outlets. It also scans for loaded wording, and it pulls out the checkable claims — numbers, dates, quotes, who-said-what — and looks each one up against published fact-checkers. When the post is a picture — a screenshot, a meme, a photo with words on it — upload the screenshot instead and the app reads the words out of it and scores those. What it can't work out on its own, it asks you — at most three quick questions, all optional. Every score comes from the signals that fired, and the report shows each one and how it was checked.</p>
 <h2>Check a post</h2>
 %s
 <form method="post" action="/analyze" enctype="multipart/form-data">
@@ -253,7 +264,10 @@ when it is a different fact from any link in the post.</p>
 <p class="small">Test version, Dec 7, 2026. Unvalidated against the 40
 hand-scored posts — see README.md. The domain-age signal is a candidate.
 Screenshots are read with the OCR.space free API; uploaded images are
-sent there only to read the text and are not stored by the app.</p>
+sent there only to read the text and are not stored by the app.
+Fact-checking looks claims up against published fact-checkers; live
+lookups need a free Google Fact Check Tools key (see README.md) — without
+one, the report lists the claims with a link to check each one yourself.</p>
 </body></html>""" % (PAGE_CSS, err, html.escape(text),
                      html.escape(account_name, quote=True), account_opts)
 
@@ -652,9 +666,11 @@ async def report(request: Request):
             error="Paste the post text first — or upload a screenshot of "
                   "the post. That is all the app needs to start.")
     # Links already carry their registration dates from step 1; no
-    # second RDAP round.
+    # second RDAP round. The fact-check step runs here, on the final
+    # text — including any OCR text the reader corrected on step 2.
     result = score_post(post)
-    return report_page(build_report(post, result))
+    factcheck = check_claims(post["text"], api_key=factcheck_api_key())
+    return report_page(build_report(post, result, factcheck=factcheck))
 
 
 @app.post("/api/analyze")
@@ -665,6 +681,8 @@ async def api_analyze(request: Request):
     """
     post = await request.json()
     result = score_post(post, resolve_dates=bool(post.get("resolve_dates")))
+    factcheck = check_claims(post.get("text", ""),
+                             api_key=factcheck_api_key())
     return JSONResponse({
         "layer_a_total": result["layer_a_total"],
         "layer_a_label": result["layer_a_label"],
@@ -677,8 +695,9 @@ async def api_analyze(request: Request):
         "notes": result["notes"],
         "links": result["links"],
         "auto": result["auto"],
-        "report": build_report(post, result),
-        "how_checked": build_how_checked(post, result),
+        "factcheck": factcheck,
+        "report": build_report(post, result, factcheck=factcheck),
+        "how_checked": build_how_checked(post, result, factcheck=factcheck),
     })
 
 

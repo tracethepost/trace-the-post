@@ -39,6 +39,17 @@ questionnaire up front. The engine decides on its own:
   says so plainly and falls back to the pasted text — or asks the
   reader to type the text in. Images are processed in memory only and
   never saved; they are sent to OCR.space only to read the text.
+- **Fact-checking (Dec 7, 2026):** the report pulls the checkable
+  claims out of the post text — numbers, dates, quotes, named
+  entities, causal claims ("X causes Y"), "X said Y" — and looks each
+  one up against published fact-checkers (Google Fact Check Tools
+  API). A verdict in the report always comes from a named
+  fact-checker, with a link — the app never calls a post true or false
+  on its own. No match means "no fact-check found". With no API key
+  set, no live lookup runs: the report lists the claims with a
+  one-click link to Google Fact Check Explorer for each one. The
+  check runs on the final report text, so it covers words read out of
+  a screenshot too.
 
 After the automatic scores, the app asks at most three quick optional
 confirms — unsourced claim (B2), impersonation (B3), fake persona
@@ -185,6 +196,77 @@ check), `POST /report` (final report), `POST /api/analyze` (JSON API,
 same input schema as the engine, plus `"resolve_dates": true` for live
 RDAP lookups), `GET /health`. Dependencies are in `requirements.txt`
 (fastapi, uvicorn, python-multipart — installed in `.venv/`).
+
+## Fact-checking (Dec 7, 2026)
+
+The report adds a "What the sources say" section. It works in three
+steps, all in `trace_the_post.py`:
+
+1. **Extract claims** — `extract_claims(text)` pulls the checkable
+   factual claims out of the post text with rules only (stdlib, no
+   AI): numbers, dates, quotes, named entities, causal claims ("X
+   causes Y"), "X said Y". Questions, calls to action ("Share this!"),
+   pure slogans, and opinion-only sentences are dropped. At most 5
+   claims per post.
+2. **Look them up** — `search_fact_checks(claim, api_key)` queries the
+   Google Fact Check Tools API (`GET
+   https://factchecktools.googleapis.com/v1alpha1/claims:search`,
+   key as the `key` query parameter, `pageSize` 3, ~10s timeout) and
+   parses the matching reviews: publisher name, title, textualRating,
+   and url. `check_claims(text, api_key)` runs this for every
+   extracted claim.
+3. **Report what was found** — `build_factcheck_section(factcheck)`
+   lists each claim with what a published fact-checker said about it,
+   or "no fact-check found", or "not checked" with a one-click link to
+   Google Fact Check Explorer for that claim.
+
+**The rule that matters:** a verdict in the report always comes from a
+published fact-checker, shown with the fact-checker's name and a link.
+The app never stamps "true" or "false" on its own. No match means "no
+fact-check found" — that is honest, not a failure: most claims in
+ordinary posts have never been fact-checked by anyone.
+
+### Turning on live lookups — FACTCHECK_API_KEY
+
+The API is free with a Google Cloud API key (reported free quota
+~10,000 queries/day). No key is bundled, and there is no public demo
+key for this API, so without one the app runs in no-key mode (claims
+listed + search links, no live lookups).
+
+1. Go to the Google Cloud console (console.cloud.google.com) and
+   create a project (or pick an existing one).
+2. Enable the **Fact Check Tools API** for that project (APIs &
+   Services → Library → search "Fact Check Tools" → Enable).
+3. Create an API key (APIs & Services → Credentials → Create
+   Credentials → API key). Restricting the key to the Fact Check Tools
+   API is good practice.
+4. Set it as an environment variable where the app runs. On Render:
+   the service → Environment → add `FACTCHECK_API_KEY` with the key
+   as the value, then redeploy. Locally: `FACTCHECK_API_KEY=... .venv/bin/uvicorn app:app ...`.
+5. The app reads the key at report time (`factcheck_api_key()`).
+   Nothing about the key is ever shown in a report or a page.
+
+### Limits
+
+- **Only claims someone has already fact-checked get a verdict.**
+  The API searches published fact-checks (ClaimReview markup from
+  fact-checkers such as Snopes, PolitiFact, Reuters Fact Check). A
+  brand-new or obscure claim returns "no fact-check found" — the app
+  does not then go and verify it itself.
+- **Claim extraction is rules-based, not understanding.** It can miss
+  a claim phrased unusually, keep a sentence that is not really a
+  claim, or split a sentence at an abbreviation ("Dr." splits a
+  sentence; the claim usually survives in the second half). At most 5
+  claims per post.
+- **One verdict per claim is shown as the fact-checker's rating**,
+  verbatim (e.g. "False", "Mostly False", "Missing Context"). The app
+  does not combine or re-grade ratings, and it does not decide between
+  fact-checkers that disagree — if more than one review matches, up to
+  3 are listed with their links.
+- **Lookups need the network and the key.** A failed lookup is a plain
+  error in the report with the search link as the fallback, never a
+  silent zero. Each report makes at most one API call per claim
+  (at most 5).
 
 ## Known limits (carried over from v4)
 

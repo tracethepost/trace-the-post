@@ -37,6 +37,15 @@ door" now works from the pasted post text, not a questionnaire):
     text like pasted text. The report says so in plain words and shows
     the text it read, so the reader can correct it. Uploaded images
     are processed in memory only and never saved.
+  - Fact-checking (Dec 7, 2026): the engine pulls the checkable claims
+    out of the post text (numbers, dates, quotes, named entities,
+    causal claims, "X said Y") and looks each one up against published
+    fact-checkers via the Google Fact Check Tools API (see
+    search_fact_checks / check_claims). A verdict in the report always
+    comes from a named fact-checker, with a link — the engine never
+    calls a post true or false on its own. No match means "no
+    fact-check found", and with no API key the report lists the claims
+    with a link to check each one yourself.
 
 What the engine does NOT do (by design, per the v4 notes):
   - It does not prove origin or intent. Nothing here proves anything; the
@@ -77,6 +86,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import date
@@ -523,6 +533,273 @@ def prepare_image_for_ocr(image_bytes, filename="screenshot.png"):
         "that image is too large for the free OCR service even after shrinking")
 
 
+# ---------------------------------------------------------------------------
+# Fact-checking (Google Fact Check Tools API)
+# ---------------------------------------------------------------------------
+#
+# Verified Dec 7, 2026 from the API docs: the Google Fact Check Tools
+# API is free with a Google Cloud API key. Endpoint:
+#   GET https://factchecktools.googleapis.com/v1alpha1/claims:search
+# with the key as the `key` query parameter, `query` (required),
+# `languageCode`, and `pageSize`. The response holds claims (claimant,
+# claimDate) each with claimReview entries (publisher name/site, title,
+# textualRating, url). Reported free quota is ~10,000 queries/day.
+# No key is bundled — the app reads FACTCHECK_API_KEY from the
+# environment. Without a key, no live lookup runs: the report lists
+# the claims with a one-click link to Google Fact Check Explorer for
+# each one instead.
+#
+# Design rule, agreed Dec 7, 2026: a verdict in the report always comes
+# from a published fact-checker, shown with the fact-checker's name and
+# a link. The app never stamps "true" or "false" on its own. No match
+# means "no fact-check found" — honest, not a failure.
+
+FACTCHECK_URL = "https://factchecktools.googleapis.com/v1alpha1/claims:search"
+FACTCHECK_EXPLORER_URL = "https://toolbox.google.com/factcheck/explorer/search/"
+FACTCHECK_TIMEOUT_SECONDS = 10
+FACTCHECK_MAX_CLAIMS = 5
+FACTCHECK_MAX_REVIEWS = 3
+
+
+def factcheck_api_key():
+    """API key for Google Fact Check Tools: FACTCHECK_API_KEY when set,
+    otherwise None (no live lookups — the report falls back to search
+    links). No public demo key exists for this API, so there is no
+    fallback key here."""
+    return os.environ.get("FACTCHECK_API_KEY") or None
+
+
+def factcheck_explorer_link(claim):
+    """One-click link to Google Fact Check Explorer for a claim — a link
+    the reader clicks, not scraping."""
+    return FACTCHECK_EXPLORER_URL + urllib.parse.quote(claim)
+
+
+# --- Claim extraction (rules-based, stdlib only) ---
+
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
+
+# Keep-signals: a sentence is a checkable claim when it has at least one
+# of these — a number, a year/date, a quoted phrase, a causal claim, a
+# speech verb ("X said Y"), a named entity, or a statistic word.
+_CLAIM_NUMBER = re.compile(r"[\d%]")
+_CLAIM_YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
+_CLAIM_CAUSAL = re.compile(
+    r"\b(?:causes?|caused|leads?\s+to|because|due\s+to|results?\s+in|"
+    r"triggered|blamed?|responsible\s+for)\b", re.IGNORECASE)
+_CLAIM_SPEECH = re.compile(
+    r"\b(?:said|says|told|announced|claimed|admitted|reported|warned|"
+    r"promised|revealed|confirmed|denied|stated|declared)\b", re.IGNORECASE)
+_CLAIM_NAME = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b")
+_CLAIM_STAT = re.compile(
+    r"\b(?:percent|per\s*cent|million|billion|thousand|doubled|tripled|"
+    r"increased|decreased)\b", re.IGNORECASE)
+
+# Drop-rules: questions, pure slogans, calls to action with no
+# checkable content, and opinion-only sentences with no checkable
+# content. (A call to action carries no number, date, quote, causal
+# claim, speech verb, named entity, or statistic — so the keep-signal
+# check below drops it. A sentence that mixes a pointer with a real
+# claim, "Read more at [link] — the mayor resigned in 2024", is kept:
+# the claim in it is checkable.)
+_OPINION_OPENERS = re.compile(
+    r"^(?:i think|i believe|in my opinion|i feel|in my view|i reckon|"
+    r"i guess)\b", re.IGNORECASE)
+
+
+def _has_keep_signal(sentence):
+    """True when the sentence has something checkable in it."""
+    return bool(
+        _CLAIM_NUMBER.search(sentence)
+        or _CLAIM_YEAR.search(sentence)
+        or '"' in sentence or "\u201c" in sentence or "\u201d" in sentence
+        or _CLAIM_CAUSAL.search(sentence)
+        or _CLAIM_SPEECH.search(sentence)
+        or _CLAIM_NAME.search(sentence)
+        or _CLAIM_STAT.search(sentence))
+
+
+def extract_claims(text):
+    """Pull the checkable factual claims out of post text.
+
+    Splits the text into sentences and keeps the ones that carry a
+    checkable fact — numbers, dates, quotes, named entities, causal
+    claims ("X causes Y"), "X said Y". Drops questions, calls to
+    action, pure slogans, and opinion-only sentences with no checkable
+    content. Returns at most FACTCHECK_MAX_CLAIMS claims, in order,
+    deduplicated. Links are stripped first (they are not claims).
+    """
+    cleaned = _BARE_DOMAIN_RE.sub("", _URL_RE.sub("", text or ""))
+    claims = []
+    seen = set()
+    for piece in _SENTENCE_SPLIT.split(cleaned):
+        sentence = " ".join(piece.split()).strip()
+        if not sentence:
+            continue
+        if sentence.endswith("?"):
+            continue  # a question is not a claim
+        words = re.findall(r"[A-Za-z']+", sentence)
+        if len(words) < 4:
+            continue  # slogan or fragment
+        if not _has_keep_signal(sentence):
+            continue  # opinion, slogan, or call to action with nothing checkable
+        if _OPINION_OPENERS.match(sentence) and not (
+                _CLAIM_NUMBER.search(sentence) or _CLAIM_YEAR.search(sentence)
+                or _CLAIM_SPEECH.search(sentence) or _CLAIM_CAUSAL.search(sentence)
+                or _CLAIM_NAME.search(sentence)):
+            continue  # "I think ..." with no checkable content
+        key = sentence.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        claims.append(sentence)
+        if len(claims) >= FACTCHECK_MAX_CLAIMS:
+            break
+    return claims
+
+
+# --- Fact Check Tools API lookup (stdlib urllib) ---
+
+def search_fact_checks(claim, api_key, language="en", urlopen=None):
+    """Look one claim up against published fact-checkers.
+
+    Returns {"claim", "claimant", "claim_date", "reviews", "error"}.
+    Reviews are at most FACTCHECK_MAX_REVIEWS, each with publisher,
+    site, title, textualRating, url, reviewDate. No match is an empty
+    reviews list with error None — not a failure. Any failure (network,
+    bad reply, bad JSON) is a plain-language error, never a raise.
+    `urlopen` is injectable for tests; defaults to urllib.request.urlopen.
+    """
+    opener = urlopen or urllib.request.urlopen
+    params = urllib.parse.urlencode({
+        "query": claim,
+        "languageCode": language,
+        "pageSize": 3,
+        "key": api_key,
+    })
+    result = {"claim": claim, "claimant": None, "claim_date": None,
+              "reviews": [], "error": None}
+    try:
+        request = urllib.request.Request(
+            FACTCHECK_URL + "?" + params,
+            headers={"User-Agent": "TraceThePost/1.0"})
+        with opener(request, timeout=FACTCHECK_TIMEOUT_SECONDS) as response:
+            data = json.load(response)
+    except Exception:
+        result["error"] = "The fact-check service could not be reached."
+        return result
+    if not isinstance(data, dict):
+        result["error"] = ("The fact-check service returned a reply the "
+                           "app could not read.")
+        return result
+    reviews = []
+    for item in data.get("claims") or []:
+        if not isinstance(item, dict):
+            continue
+        if result["claimant"] is None:
+            result["claimant"] = item.get("claimant")
+            result["claim_date"] = item.get("claimDate")
+        for review in item.get("claimReview") or []:
+            if not isinstance(review, dict):
+                continue
+            publisher = review.get("publisher") or {}
+            reviews.append({
+                "publisher": (publisher.get("name") or publisher.get("site")
+                              or "A fact-checker"),
+                "site": publisher.get("site") or "",
+                "title": review.get("title") or "",
+                "textualRating": review.get("textualRating") or "",
+                "url": review.get("url") or "",
+                "reviewDate": review.get("reviewDate") or "",
+            })
+            if len(reviews) >= FACTCHECK_MAX_REVIEWS:
+                break
+        if len(reviews) >= FACTCHECK_MAX_REVIEWS:
+            break
+    result["reviews"] = reviews
+    return result
+
+
+def check_claims(text, api_key=None, search_fn=None):
+    """Check the post's claims against published fact-checkers.
+
+    Returns {"claims": [...], "checked_live": bool}. Each claim entry
+    has the claim, a status, any reviews found, and a one-click search
+    link. Statuses: "checked" (a fact-checker has ruled on it — the
+    verdict and link are in reviews), "no fact-check found", "not
+    checked" (no API key — the reader checks the link themselves), or
+    "error" (the lookup failed — the link is the fallback). `search_fn`
+    is injectable for tests; defaults to search_fact_checks.
+    """
+    search = search_fn or search_fact_checks
+    checked = []
+    for claim in extract_claims(text):
+        entry = {"claim": claim, "status": "not checked", "reviews": [],
+                 "search_url": factcheck_explorer_link(claim), "note": ""}
+        if api_key:
+            found = search(claim, api_key)
+            if found.get("error"):
+                entry["status"] = "error"
+                entry["note"] = found["error"]
+            elif found.get("reviews"):
+                entry["status"] = "checked"
+                entry["reviews"] = found["reviews"]
+                entry["claimant"] = found.get("claimant")
+                entry["claim_date"] = found.get("claim_date")
+            else:
+                entry["status"] = "no fact-check found"
+        checked.append(entry)
+    return {"claims": checked, "checked_live": bool(api_key)}
+
+
+def build_factcheck_section(factcheck):
+    """Report section: "What the sources say".
+
+    Per claim: the claim, then what a published fact-checker said about
+    it (publisher, verdict, link) — or "no fact-check found", or "not
+    checked" with a search link. The explainer line says plainly that
+    verdicts come from published fact-checkers, never from the app.
+    """
+    lines = []
+    lines.append("WHAT THE SOURCES SAY")
+    lines.append("Any verdict below comes from a published fact-checker, "
+                 "not from this app. The app only looked each claim up and "
+                 "shows what the fact-checker said, with a link so you can "
+                 "read it yourself. The app never calls a post true or "
+                 "false on its own.")
+    claims = (factcheck or {}).get("claims") or []
+    if not claims:
+        lines.append("No checkable claims were found in this post — it is "
+                     "mostly opinion, slogans, or questions, so there was "
+                     "nothing to look up.")
+        return "\n".join(lines)
+    for entry in claims:
+        lines.append("")
+        lines.append('Claim: "%s"' % entry["claim"])
+        status = entry.get("status")
+        if status == "checked":
+            for review in entry.get("reviews") or []:
+                rating = review.get("textualRating") or "no rating given"
+                lines.append('  Found: %s — "%s" — rated "%s" (%s)'
+                             % (review.get("publisher") or "A fact-checker",
+                                review.get("title") or "fact-check",
+                                rating, review.get("url") or ""))
+        elif status == "no fact-check found":
+            lines.append("  No fact-check found: no published fact-checker "
+                         "has checked this claim yet. That does not mean it "
+                         "is true or false — only that nobody has checked it.")
+        elif status == "error":
+            lines.append("  The fact-check lookup failed (%s). Check it "
+                         "yourself: %s"
+                         % (entry.get("note") or "no reason given",
+                            entry.get("search_url") or ""))
+        else:  # not checked — no API key
+            lines.append("  Not checked: the app has no fact-check key set "
+                         "up, so it could not look this up. Check it "
+                         "yourself: %s" % entry.get("search_url") or "")
+    return "\n".join(lines)
+
+
 def _normalize_domain(domain):
     """Lowercase, strip scheme/www/port/path — 'https://WWW.RT.com/x' -> 'rt.com'."""
     d = (domain or "").strip().lower()
@@ -895,7 +1172,7 @@ def _truncate_text(text, limit):
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
-def build_how_checked(post, result):
+def build_how_checked(post, result, factcheck=None):
     """Plain-language account of how the report was reached.
 
     Every conclusion on the report traces back to a check listed here:
@@ -1004,6 +1281,24 @@ def build_how_checked(post, result):
     else:
         lines.append("  - Your answers: you confirmed none of the optional "
                      "questions, so only the automatic checks counted.")
+    if factcheck is not None:
+        claims = factcheck.get("claims") or []
+        found = sum(1 for c in claims if c.get("status") == "checked")
+        if not claims:
+            lines.append("  - Fact-checking: no checkable claims were "
+                         "found in the text, so there was nothing to look up.")
+        elif factcheck.get("checked_live"):
+            lines.append("  - Fact-checking: the app pulled %d checkable "
+                         "claim(s) out of the text and looked each one up "
+                         "against published fact-checkers (Google Fact "
+                         "Check Tools). %d of them had already been "
+                         "fact-checked." % (len(claims), found))
+        else:
+            lines.append("  - Fact-checking: the app pulled %d checkable "
+                         "claim(s) out of the text, but no fact-check key "
+                         "is set up, so it could not look them up live — "
+                         "the report links to the search for each claim "
+                         "instead." % len(claims))
     lines.append("")
     lines.append("How the scores are built: every signal that fired adds "
                  "its points (shown beside it above). The two layers are "
@@ -1035,9 +1330,13 @@ def build_how_checked(post, result):
     return "\n".join(lines)
 
 
-def build_report(post, result):
+def build_report(post, result, factcheck=None, api_key=None):
     """v4-style report: lead with Layer B, Layer A as supporting context,
-    never a flat yes/no. Always lists which signals fired."""
+    never a flat yes/no. Always lists which signals fired. When no
+    fact-check result is passed in, the report runs the fact-check step
+    itself (no live lookups without an API key — see check_claims) and
+    adds the "What the sources say" section before "How this was
+    checked"."""
     lines = []
     lines.append("Trace the Post — provenance report (checklist v4)")
     lines.append("")
@@ -1085,8 +1384,12 @@ def build_report(post, result):
         lines.append("")
         for note in result["notes"]:
             lines.append("Note: %s" % note)
+    if factcheck is None:
+        factcheck = check_claims(post.get("text", ""), api_key=api_key)
     lines.append("")
-    lines.append(build_how_checked(post, result))
+    lines.append(build_factcheck_section(factcheck))
+    lines.append("")
+    lines.append(build_how_checked(post, result, factcheck=factcheck))
     return "\n".join(lines)
 
 
@@ -1159,7 +1462,7 @@ def main(argv=None):
     with open(args.input, encoding="utf-8") as fh:
         post = json.load(fh)
     result = score_post(post, resolve_dates=args.rdap)
-    print(build_report(post, result))
+    print(build_report(post, result, api_key=factcheck_api_key()))
     if args.json:
         print("")
         print(json.dumps(result, indent=2, default=str))

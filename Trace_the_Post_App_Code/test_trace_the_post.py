@@ -10,8 +10,10 @@ hand-scored posts: the test dataset build was stopped Nov 30, 2026.
 import unittest
 
 from trace_the_post import (
+    build_factcheck_section,
     build_how_checked,
     build_report,
+    check_claims,
     detect_a1,
     detect_a2,
     detect_a4,
@@ -22,12 +24,16 @@ from trace_the_post import (
     detect_c2,
     detect_c3,
     enrich_links_with_rdap,
+    extract_claims,
     extract_urls,
+    factcheck_api_key,
+    factcheck_explorer_link,
     label,
     months_between,
     ocr_extract_text,
     prepare_image_for_ocr,
     score_post,
+    search_fact_checks,
 )
 
 
@@ -863,6 +869,424 @@ class TestScreenshotUpload(unittest.TestCase):
         self.assertIn("corrected screenshot words", post["text"])
         self.assertEqual(post["ocr_text"], "corrected screenshot words")
         self.assertEqual(post["text_source"], "both")
+
+
+class TestExtractClaims(unittest.TestCase):
+    def test_keeps_number_claim(self):
+        claims = extract_claims("Unemployment rose to 12% last year.")
+        self.assertEqual(len(claims), 1)
+        self.assertIn("12%", claims[0])
+
+    def test_keeps_year_claim(self):
+        claims = extract_claims("The law passed in 2019.")
+        self.assertEqual(len(claims), 1)
+
+    def test_keeps_quote_and_speech_claim(self):
+        claims = extract_claims(
+            "'We will close the library,' the mayor announced.")
+        self.assertEqual(len(claims), 1)
+        self.assertIn("announced", claims[0])
+
+    def test_keeps_causal_claim(self):
+        claims = extract_claims("Smoking causes lung cancer.")
+        self.assertEqual(len(claims), 1)
+
+    def test_keeps_named_entity_claim(self):
+        claims = extract_claims("Joe Biden signed the bill on Tuesday.")
+        self.assertEqual(len(claims), 1)
+
+    def test_drops_question(self):
+        self.assertEqual(
+            extract_claims("Did you know the election was stolen?"), [])
+
+    def test_drops_opinion_only(self):
+        self.assertEqual(extract_claims("I think this is terrible."), [])
+        self.assertEqual(extract_claims("In my opinion, this is a disgrace."), [])
+
+    def test_drops_slogan(self):
+        self.assertEqual(extract_claims("Wake up, America!"), [])
+        self.assertEqual(extract_claims("This is disgusting!"), [])
+
+    def test_drops_call_to_action(self):
+        self.assertEqual(
+            extract_claims("Share this before they delete it!"), [])
+
+    def test_caps_at_five(self):
+        text = " ".join(
+            "The budget rose by %d percent in 202%d." % (n, n)
+            for n in range(7))
+        self.assertEqual(len(extract_claims(text)), 5)
+
+    def test_dedupes(self):
+        text = ("The budget rose by 2 percent in 2020. "
+                "The budget rose by 2 percent in 2020.")
+        self.assertEqual(len(extract_claims(text)), 1)
+
+    def test_empty_text(self):
+        self.assertEqual(extract_claims(""), [])
+        self.assertEqual(extract_claims(None), [])
+
+    def test_links_stripped_not_claims(self):
+        claims = extract_claims(
+            "Read more at https://example.com — the mayor resigned in 2024.")
+        self.assertEqual(len(claims), 1)
+        self.assertIn("resigned in 2024", claims[0])
+        self.assertNotIn("example.com", claims[0])
+
+    def test_mixed_post_keeps_only_claims(self):
+        text = ("Wake up! Did you know the truth? The mayor said the "
+                "library will cost $4 million and open in 2027. I think "
+                "this is terrible. Share this now!")
+        claims = extract_claims(text)
+        self.assertEqual(len(claims), 1)
+        self.assertIn("$4 million", claims[0])
+
+
+class TestSearchFactChecks(unittest.TestCase):
+    SAMPLE_JSON = (
+        '{"claims": [{"text": "The city library closed in 2020", '
+        '"claimant": "A social media post", '
+        '"claimDate": "2024-01-15T00:00:00Z", "claimReview": ['
+        '{"publisher": {"name": "Maine Fact Check", '
+        '"site": "mainefactcheck.example"}, '
+        '"url": "https://example.com/factcheck/library", '
+        '"title": "No, the city library did not close in 2020", '
+        '"textualRating": "False", '
+        '"reviewDate": "2024-02-01T00:00:00Z"}]}]}')
+
+    def _stub(self, payload, record=None):
+        import io
+
+        class _Resp:
+            def __enter__(self):
+                return io.StringIO(payload)
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            if record is not None:
+                record.append(request.full_url)
+            return _Resp()
+
+        return fake_urlopen
+
+    def test_parses_review(self):
+        found = search_fact_checks(
+            "The city library closed in 2020", "test-key",
+            urlopen=self._stub(self.SAMPLE_JSON))
+        self.assertIsNone(found["error"])
+        self.assertEqual(found["claimant"], "A social media post")
+        self.assertEqual(found["claim_date"], "2024-01-15T00:00:00Z")
+        self.assertEqual(len(found["reviews"]), 1)
+        review = found["reviews"][0]
+        self.assertEqual(review["publisher"], "Maine Fact Check")
+        self.assertEqual(review["title"],
+                         "No, the city library did not close in 2020")
+        self.assertEqual(review["textualRating"], "False")
+        self.assertEqual(review["url"],
+                         "https://example.com/factcheck/library")
+
+    def test_request_url_has_params(self):
+        record = []
+        search_fact_checks("The city library closed in 2020", "test-key",
+                           urlopen=self._stub(self.SAMPLE_JSON, record))
+        self.assertEqual(len(record), 1)
+        self.assertIn("claims:search", record[0])
+        self.assertIn("pageSize=3", record[0])
+        self.assertIn("languageCode=en", record[0])
+        self.assertIn("key=test-key", record[0])
+
+    def test_no_claims_is_empty_not_error(self):
+        found = search_fact_checks("An obscure claim nobody checked",
+                                   "test-key",
+                                   urlopen=self._stub('{"claims": []}'))
+        self.assertIsNone(found["error"])
+        self.assertEqual(found["reviews"], [])
+
+    def test_reviews_capped_at_three(self):
+        import json
+        payload = json.dumps({"claims": [
+            {"text": "claim one", "claimant": "a post",
+             "claimReview": [
+                 {"publisher": {"name": "Checker One"},
+                  "url": "https://example.com/1", "title": "t1",
+                  "textualRating": "False"},
+                 {"publisher": {"name": "Checker Two"},
+                  "url": "https://example.com/2", "title": "t2",
+                  "textualRating": "False"}]},
+            {"text": "claim two", "claimant": "a post",
+             "claimReview": [
+                 {"publisher": {"name": "Checker Three"},
+                  "url": "https://example.com/3", "title": "t3",
+                  "textualRating": "False"},
+                 {"publisher": {"name": "Checker Four"},
+                  "url": "https://example.com/4", "title": "t4",
+                  "textualRating": "False"}]},
+        ]})
+        found = search_fact_checks("claim one", "test-key",
+                                   urlopen=self._stub(payload))
+        self.assertEqual(len(found["reviews"]), 3)
+        self.assertEqual(found["reviews"][2]["publisher"], "Checker Three")
+
+    def test_network_failure_is_plain_error(self):
+        import urllib.error
+
+        def failing(request, timeout=None):
+            raise urllib.error.URLError("no network")
+
+        found = search_fact_checks("The city library closed in 2020",
+                                   "test-key", urlopen=failing)
+        self.assertEqual(found["reviews"], [])
+        self.assertIn("could not be reached", found["error"])
+
+    def test_bad_json_is_plain_error(self):
+        found = search_fact_checks("The city library closed in 2020",
+                                   "test-key",
+                                   urlopen=self._stub('not json at all'))
+        self.assertEqual(found["reviews"], [])
+        self.assertIsNotNone(found["error"])
+
+
+class TestCheckClaims(unittest.TestCase):
+    TEXT = ("The mayor said the library will cost $4 million and open in "
+            "2027. The city council voted 9 to 2 to approve it.")
+
+    def _review_search(self, claim, api_key):
+        return {"claim": claim, "claimant": "A post",
+                "claim_date": "2024-01-15",
+                "reviews": [{"publisher": "Maine Fact Check", "site": "",
+                             "title": "No, the city library did not close",
+                             "textualRating": "False",
+                             "url": "https://example.com/factcheck/library",
+                             "reviewDate": "2024-02-01"}],
+                "error": None}
+
+    def _no_match_search(self, claim, api_key):
+        return {"claim": claim, "claimant": None, "claim_date": None,
+                "reviews": [], "error": None}
+
+    def _failing_search(self, claim, api_key):
+        return {"claim": claim, "claimant": None, "claim_date": None,
+                "reviews": [],
+                "error": "The fact-check service could not be reached."}
+
+    def test_no_key_means_not_checked_with_search_link(self):
+        result = check_claims(self.TEXT)
+        self.assertFalse(result["checked_live"])
+        self.assertEqual(len(result["claims"]), 2)
+        for entry in result["claims"]:
+            self.assertEqual(entry["status"], "not checked")
+            self.assertIn("toolbox.google.com/factcheck/explorer/search/",
+                          entry["search_url"])
+            # The link carries the claim itself, URL-encoded.
+            self.assertIn("%20", entry["search_url"])
+
+    def test_checked_status_with_review(self):
+        result = check_claims(self.TEXT, api_key="test-key",
+                              search_fn=self._review_search)
+        self.assertTrue(result["checked_live"])
+        for entry in result["claims"]:
+            self.assertEqual(entry["status"], "checked")
+            self.assertEqual(entry["reviews"][0]["publisher"],
+                             "Maine Fact Check")
+            self.assertEqual(entry["reviews"][0]["textualRating"], "False")
+
+    def test_no_match_status(self):
+        result = check_claims(self.TEXT, api_key="test-key",
+                              search_fn=self._no_match_search)
+        for entry in result["claims"]:
+            self.assertEqual(entry["status"], "no fact-check found")
+            self.assertEqual(entry["reviews"], [])
+
+    def test_lookup_error_status_keeps_link(self):
+        result = check_claims(self.TEXT, api_key="test-key",
+                              search_fn=self._failing_search)
+        for entry in result["claims"]:
+            self.assertEqual(entry["status"], "error")
+            self.assertIn("could not be reached", entry["note"])
+            self.assertIn("toolbox.google.com", entry["search_url"])
+
+    def test_no_claims_means_empty(self):
+        result = check_claims("Wake up! Share this now!")
+        self.assertEqual(result["claims"], [])
+        self.assertFalse(result["checked_live"])
+
+    def test_explorer_link_encodes_claim(self):
+        link = factcheck_explorer_link("The library closed in 2020")
+        self.assertTrue(link.startswith(
+            "https://toolbox.google.com/factcheck/explorer/search/"))
+        self.assertIn("The%20library%20closed%20in%202020", link)
+
+
+class TestFactcheckSection(unittest.TestCase):
+    def test_checked_shows_publisher_rating_and_link(self):
+        factcheck = {"claims": [{
+            "claim": "The city library closed in 2020",
+            "status": "checked",
+            "reviews": [{"publisher": "Maine Fact Check",
+                         "title": "No, the city library did not close",
+                         "textualRating": "False",
+                         "url": "https://example.com/factcheck/library"}],
+            "search_url": "https://toolbox.google.com/factcheck/explorer/search/x",
+            "note": ""}], "checked_live": True}
+        section = build_factcheck_section(factcheck)
+        self.assertIn("WHAT THE SOURCES SAY", section)
+        self.assertIn("Maine Fact Check", section)
+        self.assertIn('"False"', section)
+        self.assertIn("https://example.com/factcheck/library", section)
+        self.assertIn("never calls a post true or false", section)
+
+    def test_no_match_says_so_plainly(self):
+        factcheck = {"claims": [{
+            "claim": "The city council voted 9 to 2",
+            "status": "no fact-check found", "reviews": [],
+            "search_url": "https://toolbox.google.com/x", "note": ""}],
+            "checked_live": True}
+        section = build_factcheck_section(factcheck)
+        self.assertIn("No fact-check found", section)
+        self.assertIn("does not mean it is true or false", section)
+
+    def test_not_checked_has_search_link(self):
+        factcheck = {"claims": [{
+            "claim": "The city council voted 9 to 2",
+            "status": "not checked", "reviews": [],
+            "search_url": "https://toolbox.google.com/factcheck/explorer/search/y",
+            "note": ""}], "checked_live": False}
+        section = build_factcheck_section(factcheck)
+        self.assertIn("Not checked", section)
+        self.assertIn("toolbox.google.com", section)
+
+    def test_error_shows_failure_and_link(self):
+        factcheck = {"claims": [{
+            "claim": "The city council voted 9 to 2",
+            "status": "error", "reviews": [],
+            "search_url": "https://toolbox.google.com/factcheck/explorer/search/y",
+            "note": "The fact-check service could not be reached."}],
+            "checked_live": True}
+        section = build_factcheck_section(factcheck)
+        self.assertIn("lookup failed", section)
+        self.assertIn("could not be reached", section)
+
+    def test_no_claims_says_nothing_to_look_up(self):
+        section = build_factcheck_section({"claims": [], "checked_live": False})
+        self.assertIn("No checkable claims were found", section)
+
+
+class TestFactcheckReport(unittest.TestCase):
+    def test_report_includes_section_by_default_no_key(self):
+        post = base_post(
+            text="The mayor said the library will cost $4 million and open in 2027.")
+        report = build_report(post, score_post(post))
+        self.assertIn("WHAT THE SOURCES SAY", report)
+        self.assertIn('Claim: "The mayor said the library will cost $4 million and open in 2027."', report)
+        self.assertIn("Not checked", report)
+        self.assertLess(report.index("WHAT THE SOURCES SAY"),
+                        report.index("HOW THIS WAS CHECKED"))
+        self.assertLess(report.index("ORIGIN"),
+                        report.index("WHAT THE SOURCES SAY"))
+
+    def test_report_with_checked_factcheck(self):
+        post = base_post(
+            text="The city library closed in 2020.")
+        factcheck = {"claims": [{
+            "claim": "The city library closed in 2020",
+            "status": "checked",
+            "reviews": [{"publisher": "Maine Fact Check",
+                         "title": "No, the city library did not close",
+                         "textualRating": "False",
+                         "url": "https://example.com/factcheck/library"}],
+            "search_url": "https://toolbox.google.com/x", "note": ""}],
+            "checked_live": True}
+        report = build_report(post, score_post(post), factcheck=factcheck)
+        self.assertIn("Maine Fact Check", report)
+        self.assertIn('"False"', report)
+
+    def test_how_checked_names_factcheck_step(self):
+        post = base_post(
+            text="The mayor said the library will cost $4 million.")
+        result = score_post(post)
+        checked = build_how_checked(
+            post, result,
+            factcheck={"claims": [{
+                "claim": "The mayor said the library will cost $4 million.",
+                "status": "not checked", "reviews": [],
+                "search_url": "https://toolbox.google.com/x", "note": ""}],
+                "checked_live": False})
+        self.assertIn("Fact-checking:", checked)
+        self.assertIn("no fact-check key is set up", checked)
+
+    def test_how_checked_live_factcheck(self):
+        post = base_post(text="The city library closed in 2020.")
+        result = score_post(post)
+        checked = build_how_checked(
+            post, result,
+            factcheck={"claims": [{
+                "claim": "The city library closed in 2020",
+                "status": "checked",
+                "reviews": [{"publisher": "Maine Fact Check"}],
+                "search_url": "https://toolbox.google.com/x", "note": ""}],
+                "checked_live": True})
+        self.assertIn("1 of them had already been fact-checked", checked)
+
+    def test_report_without_claims_says_so(self):
+        post = base_post(text="The library book sale is on Saturday.")
+        report = build_report(post, score_post(post))
+        self.assertIn("No checkable claims were found", report)
+
+
+class TestFactcheckApiKey(unittest.TestCase):
+    def test_env_key_wins(self):
+        import os
+        old = os.environ.get("FACTCHECK_API_KEY")
+        os.environ["FACTCHECK_API_KEY"] = "fc-test-key"
+        try:
+            self.assertEqual(factcheck_api_key(), "fc-test-key")
+        finally:
+            if old is None:
+                del os.environ["FACTCHECK_API_KEY"]
+            else:
+                os.environ["FACTCHECK_API_KEY"] = old
+
+    def test_no_key_is_none(self):
+        import os
+        old = os.environ.pop("FACTCHECK_API_KEY", None)
+        try:
+            self.assertIsNone(factcheck_api_key())
+        finally:
+            if old is not None:
+                os.environ["FACTCHECK_API_KEY"] = old
+
+
+class TestFactcheckWeb(unittest.TestCase):
+    def test_form_page_mentions_fact_checking(self):
+        import app as webapp
+        html = webapp.form_page()
+        self.assertIn("fact-check", html.lower())
+        self.assertIn("published fact-checkers", html)
+
+    def test_final_post_text_feeds_claims(self):
+        import app as webapp
+        form = {
+            "text": "The mayor said the library will cost $4 million.",
+            "ocr_text": "",
+            "text_source": "typed",
+            "ocr_note": "",
+            "account_name": "",
+            "account_type": "ordinary",
+            "post_date": "",
+            "post_url": "",
+            "age_months": "",
+            "has_photo": "",
+            "followers": "",
+            "following": "",
+            "generic_name": "",
+            "links_json": "[]",
+        }
+        post = webapp._final_post(form)
+        claims = extract_claims(post["text"])
+        self.assertEqual(len(claims), 1)
+        self.assertIn("$4 million", claims[0])
 
 
 if __name__ == "__main__":
