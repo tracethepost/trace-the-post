@@ -1,7 +1,8 @@
 """Logic tests for the Trace the Post v4 scoring engine.
 
 These test the SCORING LOGIC only — thresholds, detectors, the A4/A7
-rule, A8 date math, and the C-signal fold. They use synthetic inputs,
+rule, A8 date math, the C-signal fold, and the screenshot OCR path
+(stubbed — no live OCR service is touched). They use synthetic inputs,
 not real posts. The engine has NOT been validated against the 40
 hand-scored posts: the test dataset build was stopped Nov 30, 2026.
 """
@@ -24,6 +25,8 @@ from trace_the_post import (
     extract_urls,
     label,
     months_between,
+    ocr_extract_text,
+    prepare_image_for_ocr,
     score_post,
 )
 
@@ -597,6 +600,269 @@ class TestHowChecked(unittest.TestCase):
         self.assertLess(report.index("PROPAGANDA"), report.index("ORIGIN"))
         self.assertLess(report.index("ORIGIN"),
                         report.index("HOW THIS WAS CHECKED"))
+
+
+class TestOcrExtract(unittest.TestCase):
+    def _stub_response(self, payload):
+        import io
+        import trace_the_post as engine
+
+        class _Resp:
+            def __enter__(self):
+                return io.StringIO(payload)
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            return _Resp()
+
+        return engine, fake_urlopen
+
+    def test_ocr_returns_text(self):
+        _, fake = self._stub_response(
+            '{"ParsedResults": [{"ParsedText": "Hello world\\nSecond line"}], '
+            '"OCRExitCode": 1, "IsErroredOnProcessing": false}')
+        text, error = ocr_extract_text(b"fake-bytes", "shot.png", urlopen=fake)
+        self.assertEqual(text, "Hello world\nSecond line")
+        self.assertIsNone(error)
+
+    def test_ocr_error_flag_is_plain_error(self):
+        _, fake = self._stub_response(
+            '{"ParsedResults": [], "OCRExitCode": 3, '
+            '"IsErroredOnProcessing": true, '
+            '"ErrorMessage": "Unable to recognize the file type"}')
+        text, error = ocr_extract_text(b"fake-bytes", "shot.png", urlopen=fake)
+        self.assertEqual(text, "")
+        self.assertIn("could not read that image", error)
+
+    def test_ocr_no_text_is_plain_error(self):
+        _, fake = self._stub_response(
+            '{"ParsedResults": [{"ParsedText": "   "}], "OCRExitCode": 1, '
+            '"IsErroredOnProcessing": false}')
+        text, error = ocr_extract_text(b"fake-bytes", "shot.png", urlopen=fake)
+        self.assertEqual(text, "")
+        self.assertIn("No readable text", error)
+
+    def test_ocr_network_failure_is_plain_error(self):
+        import urllib.error
+
+        def failing(request, timeout=None):
+            raise urllib.error.URLError("no network")
+
+        text, error = ocr_extract_text(b"fake-bytes", "shot.png", urlopen=failing)
+        self.assertEqual(text, "")
+        self.assertIn("could not be reached", error)
+
+    def test_ocr_bad_json_is_plain_error(self):
+        _, fake = self._stub_response('not json at all')
+        text, error = ocr_extract_text(b"fake-bytes", "shot.png", urlopen=fake)
+        self.assertEqual(text, "")
+        self.assertIsNotNone(error)
+
+    def test_ocr_env_key_wins(self):
+        import os
+        import trace_the_post as engine
+        old = os.environ.get("OCR_SPACE_API_KEY")
+        os.environ["OCR_SPACE_API_KEY"] = "test-key-123"
+        try:
+            self.assertEqual(engine.ocr_api_key(), "test-key-123")
+        finally:
+            if old is None:
+                del os.environ["OCR_SPACE_API_KEY"]
+            else:
+                os.environ["OCR_SPACE_API_KEY"] = old
+
+    def test_ocr_demo_key_is_default(self):
+        import os
+        import trace_the_post as engine
+        old = os.environ.pop("OCR_SPACE_API_KEY", None)
+        try:
+            self.assertEqual(engine.ocr_api_key(), "helloworld")
+        finally:
+            if old is not None:
+                os.environ["OCR_SPACE_API_KEY"] = old
+
+
+class TestPrepareImage(unittest.TestCase):
+    def _make_png(self, width, height, noise=False):
+        import io
+        import os
+        from PIL import Image
+        if noise:
+            img = Image.frombytes(
+                "RGB", (width, height), os.urandom(width * height * 3))
+        else:
+            img = Image.new("RGB", (width, height), (255, 255, 255))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_small_image_unchanged(self):
+        data = self._make_png(200, 100)
+        out, name, note = prepare_image_for_ocr(data, "shot.png")
+        self.assertEqual(out, data)
+        self.assertEqual(name, "shot.png")
+        self.assertEqual(note, "")
+
+    def test_large_image_shrunk_under_limit(self):
+        data = self._make_png(3000, 2000, noise=True)
+        self.assertGreater(len(data), 1_000_000)
+        out, name, note = prepare_image_for_ocr(data, "shot.png")
+        self.assertLessEqual(len(out), 950_000)
+        self.assertTrue(out[:3] == b"\xff\xd8\xff")
+        self.assertTrue(name.endswith(".jpg"))
+        self.assertIn("1 MB", note)
+
+    def test_non_image_raises(self):
+        with self.assertRaises(ValueError):
+            prepare_image_for_ocr(b"x" * 2_000_000, "shot.png")
+
+
+class TestHowCheckedOcr(unittest.TestCase):
+    def test_ocr_bullet_names_screenshot_and_text(self):
+        post = base_post(text="words from the picture",
+                         ocr_text="words from the picture",
+                         text_source="screenshot")
+        result = score_post(post)
+        checked = build_how_checked(post, result)
+        self.assertIn("read the words out of the screenshot", checked)
+        self.assertIn("words from the picture", checked)
+
+    def test_ocr_note_shown(self):
+        post = base_post(
+            text="typed words",
+            ocr_note="The OCR service could not be reached. Only the text "
+                     "you pasted was scored.",
+            text_source="typed")
+        checked = build_how_checked(post, score_post(post))
+        self.assertIn("could not be reached", checked)
+
+    def test_no_ocr_no_screenshot_line(self):
+        checked = build_how_checked(base_post(), score_post(base_post()))
+        self.assertNotIn("screenshot", checked)
+
+    def test_text_source_both_line(self):
+        post = base_post(text="typed and pictured",
+                         ocr_text="pictured words",
+                         text_source="both")
+        checked = build_how_checked(post, score_post(post))
+        self.assertIn("pasted the post text and uploaded a screenshot", checked)
+
+    def test_ocr_shown_in_report(self):
+        post = base_post(text="words from the picture",
+                         ocr_text="words from the picture",
+                         text_source="screenshot")
+        report = build_report(post, score_post(post))
+        self.assertIn("read the words out of the screenshot", report)
+
+
+class TestScreenshotUpload(unittest.TestCase):
+    """App-level upload handling (app.py), with the OCR call stubbed —
+    no live OCR service is touched here."""
+
+    def _png_bytes(self, extra=b"x" * 100):
+        return b"\x89PNG\r\n\x1a\n" + extra
+
+    def test_ocr_text_flows_into_scoring(self):
+        import app as webapp
+        shot = webapp.process_screenshot(
+            self._png_bytes(), "image/png", "shot.png",
+            ocr_fn=lambda d, f: ("See the full story at sputniknews.com", None))
+        self.assertIsNone(shot["error"])
+        self.assertIn("sputniknews.com", shot["ocr_text"])
+        post = base_post(text=shot["ocr_text"])
+        result = score_post(post)
+        self.assertIn("A4", result["fired"])
+
+    def test_ocr_failure_is_plain_message(self):
+        import app as webapp
+        shot = webapp.process_screenshot(
+            self._png_bytes(), "image/png", "shot.png",
+            ocr_fn=lambda d, f: ("", "The OCR service could not be reached."))
+        self.assertEqual(shot["ocr_text"], "")
+        self.assertEqual(shot["kind"], "ocr")
+        self.assertIn("could not be reached", shot["error"])
+
+    def test_ocr_no_text_is_plain_message(self):
+        import app as webapp
+        shot = webapp.process_screenshot(
+            self._png_bytes(), "image/png", "shot.png",
+            ocr_fn=lambda d, f: ("", "No readable text was found in the image."))
+        self.assertEqual(shot["kind"], "ocr")
+        self.assertIn("No readable text", shot["error"])
+
+    def test_oversized_upload_rejected(self):
+        import app as webapp
+        big = b"\x89PNG\r\n\x1a\n" + b"x" * (5 * 1024 * 1024)
+        shot = webapp.process_screenshot(big, "image/png", "shot.png")
+        self.assertEqual(shot["kind"], "validation")
+        self.assertIn("5 MB", shot["error"])
+
+    def test_non_image_rejected(self):
+        import app as webapp
+        shot = webapp.process_screenshot(b"hello world", "text/plain", "notes.txt")
+        self.assertEqual(shot["kind"], "validation")
+        self.assertIn("not an image", shot["error"])
+
+    def test_wrong_magic_bytes_rejected(self):
+        import app as webapp
+        shot = webapp.process_screenshot(b"garbage-bytes-here", "image/png", "shot.png")
+        self.assertEqual(shot["kind"], "validation")
+        self.assertIn("could not be read as an image", shot["error"])
+
+    def test_check_page_shows_correction_box(self):
+        import app as webapp
+        post = base_post(text="words from the picture",
+                         ocr_text="words from the picture",
+                         text_source="screenshot")
+        result = score_post(post)
+        html = webapp.check_page(post, result, result["links"],
+                                 ocr_text="words from the picture")
+        self.assertIn('name="ocr_text"', html)
+        self.assertIn("words from the picture", html)
+        self.assertIn("Correct anything it misread", html)
+
+    def test_check_page_shows_ocr_error(self):
+        import app as webapp
+        post = base_post(text="typed words")
+        result = score_post(post)
+        html = webapp.check_page(post, result, result["links"],
+                                 ocr_error="The OCR service could not be reached.")
+        self.assertIn("could not read the words out of your screenshot", html)
+        self.assertIn("The OCR service could not be reached.", html)
+
+    def test_form_page_prefills_text(self):
+        import app as webapp
+        html = webapp.form_page(error="try again", text="my pasted words",
+                                account_name="Some Account")
+        self.assertIn("my pasted words", html)
+        self.assertIn("Some Account", html)
+        self.assertIn("try again", html)
+
+    def test_final_post_merges_corrected_ocr(self):
+        import app as webapp
+        form = {
+            "text": "pasted words",
+            "ocr_text": "corrected screenshot words",
+            "text_source": "both",
+            "ocr_note": "",
+            "account_name": "",
+            "account_type": "ordinary",
+            "post_date": "",
+            "post_url": "",
+            "age_months": "",
+            "has_photo": "",
+            "followers": "",
+            "following": "",
+            "generic_name": "",
+            "links_json": "[]",
+        }
+        post = webapp._final_post(form)
+        self.assertIn("pasted words", post["text"])
+        self.assertIn("corrected screenshot words", post["text"])
+        self.assertEqual(post["ocr_text"], "corrected screenshot words")
+        self.assertEqual(post["text_source"], "both")
 
 
 if __name__ == "__main__":

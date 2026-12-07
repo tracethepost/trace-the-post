@@ -30,6 +30,15 @@ questionnaire up front. The engine decides on its own:
   and B1 fires only if the user confirms.
 - **A5 wording match** stays a manual confirm (no corpus to match
   against automatically).
+- **Screenshots (Dec 7, 2026):** when the post is a picture — a
+  screenshot, a meme, a photo with words on it — the reader uploads
+  the image and the app reads the words out of it (OCR.space free
+  API) and scores those words like pasted text. The words it read are
+  shown on the next page in an editable box, so misreads can be
+  corrected before the report. If the words cannot be read, the app
+  says so plainly and falls back to the pasted text — or asks the
+  reader to type the text in. Images are processed in memory only and
+  never saved; they are sent to OCR.space only to read the text.
 
 After the automatic scores, the app asks at most three quick optional
 confirms — unsourced claim (B2), impersonation (B3), fake persona
@@ -117,6 +126,13 @@ python3 trace_the_post.py --selftest                 # logic tests
   operation-report wording, and in a hand test only against a source other
   than the post's own source. Sharing a phrase, slogan, or narrative theme
   does NOT fire A5.
+- `ocr_text`, `ocr_note`, `text_source`: set by the web app when the
+  scored text came from an uploaded screenshot. `ocr_text` is the text
+  read out of the image (as corrected by the reader on step 2);
+  `text_source` is "typed", "screenshot", or "both"; `ocr_note` is a
+  plain note when the screenshot could not be read. The report says so
+  in plain words and shows the text it read. The JSON API accepts
+  these fields too.
 
 ## What the engine decides itself vs what it asks
 
@@ -141,6 +157,22 @@ A paste-the-post form wired to the engine. Two steps: paste the text
 optional quick check (step 2), then the full report. Built and tested
 locally Nov 30, 2026 (form POST and JSON API both verified: a state-media-linked post with two judgment questions ticked scored B 6 High / A 3 Medium; an ordinary post scored 0/0). Rebuilt Dec 6, 2026: the
 ~10-question form is gone; the app now works from the pasted text.
+Screenshots added Dec 7, 2026: step 1 takes an optional image upload
+(PNG/JPG, max 5 MB); the app reads the words out of it and scores
+those, showing the words it read for correction on step 2.
+
+Screenshot OCR runs on the OCR.space free API — verified Dec 7, 2026
+from https://ocr.space/ocrapi: free plan 25,000 requests/month, 500
+requests/day per IP, 1 MB file-size limit; endpoint POST
+https://api.ocr.space/parse/image. The app sends the API key in the
+`OCR_SPACE_API_KEY` environment variable when set, and otherwise uses
+OCR.space's documented public demo key ("helloworld") — no private key
+is ever hardcoded, and local testing works without a key. Images over
+the free plan's 1 MB limit are shrunk in memory first (Pillow:
+downscale to at most 2000 px on the long side, JPEG quality 85, then
+lower if still too big). Uploaded images are processed in memory only
+and never saved to disk; they are sent to OCR.space only to read the
+text.
 
 ```bash
 cd ~/workspace/goals/social-media-source-provenance-tool/files/test-version
@@ -184,6 +216,14 @@ RDAP lookups), `GET /health`. Dependencies are in `requirements.txt`
 - **B1 pre-flag is a curated word list, not a judgment.** It shows
   loaded words found in the text; B1 fires only if the user confirms.
   Ordinary reporting words are deliberately left off the list.
+- **OCR can misread.** The text the app reads out of a screenshot is
+  shown for correction before scoring, and the report shows the text
+  it read. Blurry, handwritten, or heavily stylized text may fail
+  outright — then the app says so and asks the reader to type the
+  text in. The free OCR plan caps files at 1 MB (the app shrinks
+  larger images first) and 500 requests/day per IP; a busy day could
+  hit the cap, and the app reports that as a plain failure, never a
+  silent zero.
 - **aljazeera.com and trtworld.com** are on the A4 list as state-funded
   broadcasters. They are editorially independent in practice in ways RT
   and Sputnik are not; if the list is ever used for live scoring, revisit

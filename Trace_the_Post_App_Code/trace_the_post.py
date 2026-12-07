@@ -32,13 +32,20 @@ door" now works from the pasted post text, not a questionnaire):
     confirms — the engine never fires B1 on its own.
   - A5 (verbatim wording match) stays a manual confirm: there is no
     corpus to match against automatically.
+  - Screenshots: the app can read the words out of a screenshot via
+    OCR (OCR.space free API — see ocr_extract_text) and score that
+    text like pasted text. The report says so in plain words and shows
+    the text it read, so the reader can correct it. Uploaded images
+    are processed in memory only and never saved.
 
 What the engine does NOT do (by design, per the v4 notes):
   - It does not prove origin or intent. Nothing here proves anything; the
     report lists which signals fired and lets the reader judge.
   - It does not look up IP addresses (platforms don't expose them).
   - It does not scrape, and it never fetches a post URL. It works on the
-    text the user pastes in, plus values the user confirms.
+    text the user pastes in, plus values the user confirms. It does not
+    fetch images from a post URL either — a screenshot has to be
+    uploaded by the reader.
   - A5 (verbatim wording match) is a manual input: the caller must have
     compared the text against published operation-report wording and applies
     the hand-test held-out rule (a match counts only against a source other
@@ -66,10 +73,12 @@ thresholds are engine defaults, not checklist wording.
 
 import argparse
 import json
+import os
 import re
 import sys
 import urllib.error
 import urllib.request
+import uuid
 from datetime import date
 
 # ---------------------------------------------------------------------------
@@ -356,6 +365,162 @@ def enrich_links_with_rdap(links, post_date, lookup=None):
                 link["registered"] = found
         enriched.append(link)
     return enriched
+
+
+# ---------------------------------------------------------------------------
+# Screenshot OCR (OCR.space free API)
+# ---------------------------------------------------------------------------
+#
+# Verified Dec 7, 2026 from https://ocr.space/ocrapi: the free plan is
+# 25,000 requests/month, 500 requests/day per IP, 1 MB file-size limit.
+# Endpoint: POST https://api.ocr.space/parse/image. A free API key is
+# available by registering; the page documents "helloworld" as the demo
+# key for its samples. The app uses OCR_SPACE_API_KEY when set and falls
+# back to that public demo key, so local testing works without a key. No
+# private key is ever hardcoded.
+#
+# Uploaded images are processed in memory only and sent to OCR.space for
+# text extraction; the app never saves them to disk.
+
+OCR_SPACE_URL = "https://api.ocr.space/parse/image"
+OCR_SPACE_DEMO_KEY = "helloworld"
+OCR_TIMEOUT_SECONDS = 30
+OCR_FREE_MAX_BYTES = 1_000_000  # free-plan file-size limit
+OCR_TARGET_MAX_BYTES = 950_000  # aim just under the limit after shrinking
+
+
+def ocr_api_key():
+    """API key for OCR.space: OCR_SPACE_API_KEY when set, otherwise the
+    public demo key OCR.space documents for its samples. Never a private
+    key."""
+    return os.environ.get("OCR_SPACE_API_KEY") or OCR_SPACE_DEMO_KEY
+
+
+def _image_content_type(filename):
+    ext = (filename or "").rsplit(".", 1)[-1].lower() if "." in (filename or "") else ""
+    return {
+        "png": "image/png",
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "gif": "image/gif",
+        "webp": "image/webp",
+        "bmp": "image/bmp",
+        "tif": "image/tiff",
+        "tiff": "image/tiff",
+    }.get(ext, "image/png")
+
+
+def _with_jpg_extension(filename):
+    base = (filename or "screenshot").rsplit(".", 1)[0] or "screenshot"
+    return base + ".jpg"
+
+
+def _multipart_body(fields, file_field, filename, file_bytes, file_type):
+    """Minimal multipart/form-data body (stdlib only). `fields` is a list
+    of (name, value) form fields; the file goes in `file_field`."""
+    boundary = "----TraceThePost" + uuid.uuid4().hex
+    parts = []
+    for name, value in fields:
+        parts.append(
+            b"--" + boundary.encode() + b"\r\n"
+            b'Content-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
+            % (name.encode(), value.encode()))
+    parts.append(
+        b"--" + boundary.encode() + b"\r\n"
+        b'Content-Disposition: form-data; name="%s"; filename="%s"\r\n'
+        b"Content-Type: %s\r\n\r\n" % (file_field.encode(),
+                                        filename.encode(),
+                                        file_type.encode())
+        + file_bytes + b"\r\n")
+    parts.append(b"--" + boundary.encode() + b"--\r\n")
+    return b"".join(parts), "multipart/form-data; boundary=" + boundary
+
+
+def ocr_extract_text(image_bytes, filename="screenshot.png",
+                     urlopen=None, api_key=None,
+                     timeout=OCR_TIMEOUT_SECONDS):
+    """Read the words out of an image via the OCR.space free API.
+
+    Returns (text, error): text is the extracted text (stripped), or ""
+    when nothing could be read; error is None on success, otherwise a
+    plain-language reason ("The OCR service could not be reached.",
+    "The OCR service could not read that image.", "No readable text was
+    found in the image."). Never guesses, never scores nothing silently
+    — the caller shows the error and falls back to asking the reader to
+    type the text. `urlopen` is injectable for tests; defaults to
+    urllib.request.urlopen.
+    """
+    opener = urlopen or urllib.request.urlopen
+    key = api_key if api_key is not None else ocr_api_key()
+    fields = [
+        ("apikey", key),
+        ("language", "auto"),
+        ("scale", "true"),
+        ("OCREngine", "2"),
+        ("isOverlayRequired", "false"),
+    ]
+    body, content_type = _multipart_body(
+        fields, "file", filename, image_bytes, _image_content_type(filename))
+    request = urllib.request.Request(
+        OCR_SPACE_URL, data=body,
+        headers={"Content-Type": content_type, "apikey": key,
+                 "User-Agent": "TraceThePost/1.0"},
+        method="POST")
+    try:
+        with opener(request, timeout=timeout) as response:
+            data = json.load(response)
+    except Exception:
+        return "", "The OCR service could not be reached."
+    if not isinstance(data, dict):
+        return "", "The OCR service returned a reply the app could not read."
+    if data.get("IsErroredOnProcessing") or data.get("ErrorMessage"):
+        return "", "The OCR service could not read that image (%s)." % (
+            data.get("ErrorMessage") or "no reason given")
+    texts = []
+    for result in data.get("ParsedResults") or []:
+        if isinstance(result, dict):
+            piece = (result.get("ParsedText") or "").strip()
+            if piece:
+                texts.append(piece)
+    text = "\n".join(texts).strip()
+    if not text:
+        return "", "No readable text was found in the image."
+    return text, None
+
+
+def prepare_image_for_ocr(image_bytes, filename="screenshot.png"):
+    """Shrink an image to fit the OCR.space free plan's 1 MB limit.
+
+    Returns (bytes, filename, note). Images already under the limit are
+    returned unchanged. Larger ones are downscaled and re-encoded as
+    JPEG (Pillow). If Pillow is unavailable, or the bytes are not an
+    image at all, raises ValueError — the caller rejects the upload
+    with a plain message. Never writes to disk.
+    """
+    if len(image_bytes) <= OCR_TARGET_MAX_BYTES:
+        return image_bytes, filename, ""
+    try:
+        from PIL import Image
+    except ImportError:
+        raise ValueError(
+            "that image is over the free OCR service's 1 MB limit")
+    import io
+    try:
+        image = Image.open(io.BytesIO(image_bytes))
+        image.load()
+    except Exception:
+        raise ValueError("that file could not be read as an image")
+    for max_side, quality in ((2000, 85), (1600, 80), (1200, 75)):
+        candidate = image.copy()
+        candidate.thumbnail((max_side, max_side))
+        buffer = io.BytesIO()
+        candidate.convert("RGB").save(buffer, format="JPEG", quality=quality)
+        data = buffer.getvalue()
+        if len(data) <= OCR_TARGET_MAX_BYTES:
+            return data, _with_jpg_extension(filename), (
+                "resized to fit the free OCR service's 1 MB limit")
+    raise ValueError(
+        "that image is too large for the free OCR service even after shrinking")
 
 
 def _normalize_domain(domain):
@@ -725,6 +890,11 @@ def score_post(post, resolve_dates=False, rdap_lookup=None):
     }
 
 
+def _truncate_text(text, limit):
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
 def build_how_checked(post, result):
     """Plain-language account of how the report was reached.
 
@@ -741,10 +911,24 @@ def build_how_checked(post, result):
     links = result.get("links", []) or []
     lines = []
     lines.append("HOW THIS WAS CHECKED")
-    lines.append("You pasted the post text (%d characters)%s."
-                 % (len(text),
-                    (" and the account name '%s'" % account.get("name"))
-                    if account.get("name") else ""))
+    source = post.get("text_source") or "typed"
+    account_bit = ((" and the account name '%s'" % account.get("name"))
+                   if account.get("name") else "")
+    if source == "screenshot":
+        lines.append("The post text came from the screenshot you uploaded "
+                     "(%d characters)%s." % (len(text), account_bit))
+    elif source == "both":
+        lines.append("You pasted the post text and uploaded a screenshot "
+                     "(%d characters in total)%s." % (len(text), account_bit))
+    else:
+        lines.append("You pasted the post text (%d characters)%s."
+                     % (len(text), account_bit))
+    if post.get("ocr_text"):
+        lines.append("Screenshot: the app read the words out of the "
+                     "screenshot you uploaded. It read: \"%s\""
+                     % _truncate_text(post["ocr_text"], 300))
+    if post.get("ocr_note"):
+        lines.append("Screenshot: %s" % post["ocr_note"])
     if post.get("post_url"):
         lines.append("The post link you gave (%s) was kept for reference "
                      "only — the app never opened it." % post["post_url"])
