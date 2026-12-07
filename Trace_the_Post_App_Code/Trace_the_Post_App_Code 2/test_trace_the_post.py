@@ -1,7 +1,8 @@
 """Logic tests for the Trace the Post v4 scoring engine.
 
 These test the SCORING LOGIC only — thresholds, detectors, the A4/A7
-rule, A8 date math, and the C-signal fold. They use synthetic inputs,
+rule, A8 date math, the C-signal fold, and the screenshot OCR path
+(stubbed — no live OCR service is touched). They use synthetic inputs,
 not real posts. The engine has NOT been validated against the 40
 hand-scored posts: the test dataset build was stopped Nov 30, 2026.
 """
@@ -9,8 +10,10 @@ hand-scored posts: the test dataset build was stopped Nov 30, 2026.
 import unittest
 
 from trace_the_post import (
+    build_factcheck_section,
     build_how_checked,
     build_report,
+    check_claims,
     detect_a1,
     detect_a2,
     detect_a4,
@@ -21,10 +24,16 @@ from trace_the_post import (
     detect_c2,
     detect_c3,
     enrich_links_with_rdap,
+    extract_claims,
     extract_urls,
+    factcheck_api_key,
+    factcheck_explorer_link,
     label,
     months_between,
+    ocr_extract_text,
+    prepare_image_for_ocr,
     score_post,
+    search_fact_checks,
 )
 
 
@@ -597,6 +606,687 @@ class TestHowChecked(unittest.TestCase):
         self.assertLess(report.index("PROPAGANDA"), report.index("ORIGIN"))
         self.assertLess(report.index("ORIGIN"),
                         report.index("HOW THIS WAS CHECKED"))
+
+
+class TestOcrExtract(unittest.TestCase):
+    def _stub_response(self, payload):
+        import io
+        import trace_the_post as engine
+
+        class _Resp:
+            def __enter__(self):
+                return io.StringIO(payload)
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            return _Resp()
+
+        return engine, fake_urlopen
+
+    def test_ocr_returns_text(self):
+        _, fake = self._stub_response(
+            '{"ParsedResults": [{"ParsedText": "Hello world\\nSecond line"}], '
+            '"OCRExitCode": 1, "IsErroredOnProcessing": false}')
+        text, error = ocr_extract_text(b"fake-bytes", "shot.png", urlopen=fake)
+        self.assertEqual(text, "Hello world\nSecond line")
+        self.assertIsNone(error)
+
+    def test_ocr_error_flag_is_plain_error(self):
+        _, fake = self._stub_response(
+            '{"ParsedResults": [], "OCRExitCode": 3, '
+            '"IsErroredOnProcessing": true, '
+            '"ErrorMessage": "Unable to recognize the file type"}')
+        text, error = ocr_extract_text(b"fake-bytes", "shot.png", urlopen=fake)
+        self.assertEqual(text, "")
+        self.assertIn("could not read that image", error)
+
+    def test_ocr_no_text_is_plain_error(self):
+        _, fake = self._stub_response(
+            '{"ParsedResults": [{"ParsedText": "   "}], "OCRExitCode": 1, '
+            '"IsErroredOnProcessing": false}')
+        text, error = ocr_extract_text(b"fake-bytes", "shot.png", urlopen=fake)
+        self.assertEqual(text, "")
+        self.assertIn("No readable text", error)
+
+    def test_ocr_network_failure_is_plain_error(self):
+        import urllib.error
+
+        def failing(request, timeout=None):
+            raise urllib.error.URLError("no network")
+
+        text, error = ocr_extract_text(b"fake-bytes", "shot.png", urlopen=failing)
+        self.assertEqual(text, "")
+        self.assertIn("could not be reached", error)
+
+    def test_ocr_bad_json_is_plain_error(self):
+        _, fake = self._stub_response('not json at all')
+        text, error = ocr_extract_text(b"fake-bytes", "shot.png", urlopen=fake)
+        self.assertEqual(text, "")
+        self.assertIsNotNone(error)
+
+    def test_ocr_env_key_wins(self):
+        import os
+        import trace_the_post as engine
+        old = os.environ.get("OCR_SPACE_API_KEY")
+        os.environ["OCR_SPACE_API_KEY"] = "test-key-123"
+        try:
+            self.assertEqual(engine.ocr_api_key(), "test-key-123")
+        finally:
+            if old is None:
+                del os.environ["OCR_SPACE_API_KEY"]
+            else:
+                os.environ["OCR_SPACE_API_KEY"] = old
+
+    def test_ocr_demo_key_is_default(self):
+        import os
+        import trace_the_post as engine
+        old = os.environ.pop("OCR_SPACE_API_KEY", None)
+        try:
+            self.assertEqual(engine.ocr_api_key(), "helloworld")
+        finally:
+            if old is not None:
+                os.environ["OCR_SPACE_API_KEY"] = old
+
+
+class TestPrepareImage(unittest.TestCase):
+    def _make_png(self, width, height, noise=False):
+        import io
+        import os
+        from PIL import Image
+        if noise:
+            img = Image.frombytes(
+                "RGB", (width, height), os.urandom(width * height * 3))
+        else:
+            img = Image.new("RGB", (width, height), (255, 255, 255))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_small_image_unchanged(self):
+        data = self._make_png(200, 100)
+        out, name, note = prepare_image_for_ocr(data, "shot.png")
+        self.assertEqual(out, data)
+        self.assertEqual(name, "shot.png")
+        self.assertEqual(note, "")
+
+    def test_large_image_shrunk_under_limit(self):
+        data = self._make_png(3000, 2000, noise=True)
+        self.assertGreater(len(data), 1_000_000)
+        out, name, note = prepare_image_for_ocr(data, "shot.png")
+        self.assertLessEqual(len(out), 950_000)
+        self.assertTrue(out[:3] == b"\xff\xd8\xff")
+        self.assertTrue(name.endswith(".jpg"))
+        self.assertIn("1 MB", note)
+
+    def test_non_image_raises(self):
+        with self.assertRaises(ValueError):
+            prepare_image_for_ocr(b"x" * 2_000_000, "shot.png")
+
+
+class TestHowCheckedOcr(unittest.TestCase):
+    def test_ocr_bullet_names_screenshot_and_text(self):
+        post = base_post(text="words from the picture",
+                         ocr_text="words from the picture",
+                         text_source="screenshot")
+        result = score_post(post)
+        checked = build_how_checked(post, result)
+        self.assertIn("read the words out of the screenshot", checked)
+        self.assertIn("words from the picture", checked)
+
+    def test_ocr_note_shown(self):
+        post = base_post(
+            text="typed words",
+            ocr_note="The OCR service could not be reached. Only the text "
+                     "you pasted was scored.",
+            text_source="typed")
+        checked = build_how_checked(post, score_post(post))
+        self.assertIn("could not be reached", checked)
+
+    def test_no_ocr_no_screenshot_line(self):
+        checked = build_how_checked(base_post(), score_post(base_post()))
+        self.assertNotIn("screenshot", checked)
+
+    def test_text_source_both_line(self):
+        post = base_post(text="typed and pictured",
+                         ocr_text="pictured words",
+                         text_source="both")
+        checked = build_how_checked(post, score_post(post))
+        self.assertIn("pasted the post text and uploaded a screenshot", checked)
+
+    def test_ocr_shown_in_report(self):
+        post = base_post(text="words from the picture",
+                         ocr_text="words from the picture",
+                         text_source="screenshot")
+        report = build_report(post, score_post(post))
+        self.assertIn("read the words out of the screenshot", report)
+
+
+class TestScreenshotUpload(unittest.TestCase):
+    """App-level upload handling (app.py), with the OCR call stubbed —
+    no live OCR service is touched here."""
+
+    def _png_bytes(self, extra=b"x" * 100):
+        return b"\x89PNG\r\n\x1a\n" + extra
+
+    def test_ocr_text_flows_into_scoring(self):
+        import app as webapp
+        shot = webapp.process_screenshot(
+            self._png_bytes(), "image/png", "shot.png",
+            ocr_fn=lambda d, f: ("See the full story at sputniknews.com", None))
+        self.assertIsNone(shot["error"])
+        self.assertIn("sputniknews.com", shot["ocr_text"])
+        post = base_post(text=shot["ocr_text"])
+        result = score_post(post)
+        self.assertIn("A4", result["fired"])
+
+    def test_ocr_failure_is_plain_message(self):
+        import app as webapp
+        shot = webapp.process_screenshot(
+            self._png_bytes(), "image/png", "shot.png",
+            ocr_fn=lambda d, f: ("", "The OCR service could not be reached."))
+        self.assertEqual(shot["ocr_text"], "")
+        self.assertEqual(shot["kind"], "ocr")
+        self.assertIn("could not be reached", shot["error"])
+
+    def test_ocr_no_text_is_plain_message(self):
+        import app as webapp
+        shot = webapp.process_screenshot(
+            self._png_bytes(), "image/png", "shot.png",
+            ocr_fn=lambda d, f: ("", "No readable text was found in the image."))
+        self.assertEqual(shot["kind"], "ocr")
+        self.assertIn("No readable text", shot["error"])
+
+    def test_oversized_upload_rejected(self):
+        import app as webapp
+        big = b"\x89PNG\r\n\x1a\n" + b"x" * (5 * 1024 * 1024)
+        shot = webapp.process_screenshot(big, "image/png", "shot.png")
+        self.assertEqual(shot["kind"], "validation")
+        self.assertIn("5 MB", shot["error"])
+
+    def test_non_image_rejected(self):
+        import app as webapp
+        shot = webapp.process_screenshot(b"hello world", "text/plain", "notes.txt")
+        self.assertEqual(shot["kind"], "validation")
+        self.assertIn("not an image", shot["error"])
+
+    def test_wrong_magic_bytes_rejected(self):
+        import app as webapp
+        shot = webapp.process_screenshot(b"garbage-bytes-here", "image/png", "shot.png")
+        self.assertEqual(shot["kind"], "validation")
+        self.assertIn("could not be read as an image", shot["error"])
+
+    def test_check_page_shows_correction_box(self):
+        import app as webapp
+        post = base_post(text="words from the picture",
+                         ocr_text="words from the picture",
+                         text_source="screenshot")
+        result = score_post(post)
+        html = webapp.check_page(post, result, result["links"],
+                                 ocr_text="words from the picture")
+        self.assertIn('name="ocr_text"', html)
+        self.assertIn("words from the picture", html)
+        self.assertIn("Correct anything it misread", html)
+
+    def test_check_page_shows_ocr_error(self):
+        import app as webapp
+        post = base_post(text="typed words")
+        result = score_post(post)
+        html = webapp.check_page(post, result, result["links"],
+                                 ocr_error="The OCR service could not be reached.")
+        self.assertIn("could not read the words out of your screenshot", html)
+        self.assertIn("The OCR service could not be reached.", html)
+
+    def test_form_page_prefills_text(self):
+        import app as webapp
+        html = webapp.form_page(error="try again", text="my pasted words",
+                                account_name="Some Account")
+        self.assertIn("my pasted words", html)
+        self.assertIn("Some Account", html)
+        self.assertIn("try again", html)
+
+    def test_final_post_merges_corrected_ocr(self):
+        import app as webapp
+        form = {
+            "text": "pasted words",
+            "ocr_text": "corrected screenshot words",
+            "text_source": "both",
+            "ocr_note": "",
+            "account_name": "",
+            "account_type": "ordinary",
+            "post_date": "",
+            "post_url": "",
+            "age_months": "",
+            "has_photo": "",
+            "followers": "",
+            "following": "",
+            "generic_name": "",
+            "links_json": "[]",
+        }
+        post = webapp._final_post(form)
+        self.assertIn("pasted words", post["text"])
+        self.assertIn("corrected screenshot words", post["text"])
+        self.assertEqual(post["ocr_text"], "corrected screenshot words")
+        self.assertEqual(post["text_source"], "both")
+
+
+class TestExtractClaims(unittest.TestCase):
+    def test_keeps_number_claim(self):
+        claims = extract_claims("Unemployment rose to 12% last year.")
+        self.assertEqual(len(claims), 1)
+        self.assertIn("12%", claims[0])
+
+    def test_keeps_year_claim(self):
+        claims = extract_claims("The law passed in 2019.")
+        self.assertEqual(len(claims), 1)
+
+    def test_keeps_quote_and_speech_claim(self):
+        claims = extract_claims(
+            "'We will close the library,' the mayor announced.")
+        self.assertEqual(len(claims), 1)
+        self.assertIn("announced", claims[0])
+
+    def test_keeps_causal_claim(self):
+        claims = extract_claims("Smoking causes lung cancer.")
+        self.assertEqual(len(claims), 1)
+
+    def test_keeps_named_entity_claim(self):
+        claims = extract_claims("Joe Biden signed the bill on Tuesday.")
+        self.assertEqual(len(claims), 1)
+
+    def test_drops_question(self):
+        self.assertEqual(
+            extract_claims("Did you know the election was stolen?"), [])
+
+    def test_drops_opinion_only(self):
+        self.assertEqual(extract_claims("I think this is terrible."), [])
+        self.assertEqual(extract_claims("In my opinion, this is a disgrace."), [])
+
+    def test_drops_slogan(self):
+        self.assertEqual(extract_claims("Wake up, America!"), [])
+        self.assertEqual(extract_claims("This is disgusting!"), [])
+
+    def test_drops_call_to_action(self):
+        self.assertEqual(
+            extract_claims("Share this before they delete it!"), [])
+
+    def test_caps_at_five(self):
+        text = " ".join(
+            "The budget rose by %d percent in 202%d." % (n, n)
+            for n in range(7))
+        self.assertEqual(len(extract_claims(text)), 5)
+
+    def test_dedupes(self):
+        text = ("The budget rose by 2 percent in 2020. "
+                "The budget rose by 2 percent in 2020.")
+        self.assertEqual(len(extract_claims(text)), 1)
+
+    def test_empty_text(self):
+        self.assertEqual(extract_claims(""), [])
+        self.assertEqual(extract_claims(None), [])
+
+    def test_links_stripped_not_claims(self):
+        claims = extract_claims(
+            "Read more at https://example.com — the mayor resigned in 2024.")
+        self.assertEqual(len(claims), 1)
+        self.assertIn("resigned in 2024", claims[0])
+        self.assertNotIn("example.com", claims[0])
+
+    def test_mixed_post_keeps_only_claims(self):
+        text = ("Wake up! Did you know the truth? The mayor said the "
+                "library will cost $4 million and open in 2027. I think "
+                "this is terrible. Share this now!")
+        claims = extract_claims(text)
+        self.assertEqual(len(claims), 1)
+        self.assertIn("$4 million", claims[0])
+
+
+class TestSearchFactChecks(unittest.TestCase):
+    SAMPLE_JSON = (
+        '{"claims": [{"text": "The city library closed in 2020", '
+        '"claimant": "A social media post", '
+        '"claimDate": "2024-01-15T00:00:00Z", "claimReview": ['
+        '{"publisher": {"name": "Maine Fact Check", '
+        '"site": "mainefactcheck.example"}, '
+        '"url": "https://example.com/factcheck/library", '
+        '"title": "No, the city library did not close in 2020", '
+        '"textualRating": "False", '
+        '"reviewDate": "2024-02-01T00:00:00Z"}]}]}')
+
+    def _stub(self, payload, record=None):
+        import io
+
+        class _Resp:
+            def __enter__(self):
+                return io.StringIO(payload)
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            if record is not None:
+                record.append(request.full_url)
+            return _Resp()
+
+        return fake_urlopen
+
+    def test_parses_review(self):
+        found = search_fact_checks(
+            "The city library closed in 2020", "test-key",
+            urlopen=self._stub(self.SAMPLE_JSON))
+        self.assertIsNone(found["error"])
+        self.assertEqual(found["claimant"], "A social media post")
+        self.assertEqual(found["claim_date"], "2024-01-15T00:00:00Z")
+        self.assertEqual(len(found["reviews"]), 1)
+        review = found["reviews"][0]
+        self.assertEqual(review["publisher"], "Maine Fact Check")
+        self.assertEqual(review["title"],
+                         "No, the city library did not close in 2020")
+        self.assertEqual(review["textualRating"], "False")
+        self.assertEqual(review["url"],
+                         "https://example.com/factcheck/library")
+
+    def test_request_url_has_params(self):
+        record = []
+        search_fact_checks("The city library closed in 2020", "test-key",
+                           urlopen=self._stub(self.SAMPLE_JSON, record))
+        self.assertEqual(len(record), 1)
+        self.assertIn("claims:search", record[0])
+        self.assertIn("pageSize=3", record[0])
+        self.assertIn("languageCode=en", record[0])
+        self.assertIn("key=test-key", record[0])
+
+    def test_no_claims_is_empty_not_error(self):
+        found = search_fact_checks("An obscure claim nobody checked",
+                                   "test-key",
+                                   urlopen=self._stub('{"claims": []}'))
+        self.assertIsNone(found["error"])
+        self.assertEqual(found["reviews"], [])
+
+    def test_reviews_capped_at_three(self):
+        import json
+        payload = json.dumps({"claims": [
+            {"text": "claim one", "claimant": "a post",
+             "claimReview": [
+                 {"publisher": {"name": "Checker One"},
+                  "url": "https://example.com/1", "title": "t1",
+                  "textualRating": "False"},
+                 {"publisher": {"name": "Checker Two"},
+                  "url": "https://example.com/2", "title": "t2",
+                  "textualRating": "False"}]},
+            {"text": "claim two", "claimant": "a post",
+             "claimReview": [
+                 {"publisher": {"name": "Checker Three"},
+                  "url": "https://example.com/3", "title": "t3",
+                  "textualRating": "False"},
+                 {"publisher": {"name": "Checker Four"},
+                  "url": "https://example.com/4", "title": "t4",
+                  "textualRating": "False"}]},
+        ]})
+        found = search_fact_checks("claim one", "test-key",
+                                   urlopen=self._stub(payload))
+        self.assertEqual(len(found["reviews"]), 3)
+        self.assertEqual(found["reviews"][2]["publisher"], "Checker Three")
+
+    def test_network_failure_is_plain_error(self):
+        import urllib.error
+
+        def failing(request, timeout=None):
+            raise urllib.error.URLError("no network")
+
+        found = search_fact_checks("The city library closed in 2020",
+                                   "test-key", urlopen=failing)
+        self.assertEqual(found["reviews"], [])
+        self.assertIn("could not be reached", found["error"])
+
+    def test_bad_json_is_plain_error(self):
+        found = search_fact_checks("The city library closed in 2020",
+                                   "test-key",
+                                   urlopen=self._stub('not json at all'))
+        self.assertEqual(found["reviews"], [])
+        self.assertIsNotNone(found["error"])
+
+
+class TestCheckClaims(unittest.TestCase):
+    TEXT = ("The mayor said the library will cost $4 million and open in "
+            "2027. The city council voted 9 to 2 to approve it.")
+
+    def _review_search(self, claim, api_key):
+        return {"claim": claim, "claimant": "A post",
+                "claim_date": "2024-01-15",
+                "reviews": [{"publisher": "Maine Fact Check", "site": "",
+                             "title": "No, the city library did not close",
+                             "textualRating": "False",
+                             "url": "https://example.com/factcheck/library",
+                             "reviewDate": "2024-02-01"}],
+                "error": None}
+
+    def _no_match_search(self, claim, api_key):
+        return {"claim": claim, "claimant": None, "claim_date": None,
+                "reviews": [], "error": None}
+
+    def _failing_search(self, claim, api_key):
+        return {"claim": claim, "claimant": None, "claim_date": None,
+                "reviews": [],
+                "error": "The fact-check service could not be reached."}
+
+    def test_no_key_means_not_checked_with_search_link(self):
+        result = check_claims(self.TEXT)
+        self.assertFalse(result["checked_live"])
+        self.assertEqual(len(result["claims"]), 2)
+        for entry in result["claims"]:
+            self.assertEqual(entry["status"], "not checked")
+            self.assertIn("toolbox.google.com/factcheck/explorer/search/",
+                          entry["search_url"])
+            # The link carries the claim itself, URL-encoded.
+            self.assertIn("%20", entry["search_url"])
+
+    def test_checked_status_with_review(self):
+        result = check_claims(self.TEXT, api_key="test-key",
+                              search_fn=self._review_search)
+        self.assertTrue(result["checked_live"])
+        for entry in result["claims"]:
+            self.assertEqual(entry["status"], "checked")
+            self.assertEqual(entry["reviews"][0]["publisher"],
+                             "Maine Fact Check")
+            self.assertEqual(entry["reviews"][0]["textualRating"], "False")
+
+    def test_no_match_status(self):
+        result = check_claims(self.TEXT, api_key="test-key",
+                              search_fn=self._no_match_search)
+        for entry in result["claims"]:
+            self.assertEqual(entry["status"], "no fact-check found")
+            self.assertEqual(entry["reviews"], [])
+
+    def test_lookup_error_status_keeps_link(self):
+        result = check_claims(self.TEXT, api_key="test-key",
+                              search_fn=self._failing_search)
+        for entry in result["claims"]:
+            self.assertEqual(entry["status"], "error")
+            self.assertIn("could not be reached", entry["note"])
+            self.assertIn("toolbox.google.com", entry["search_url"])
+
+    def test_no_claims_means_empty(self):
+        result = check_claims("Wake up! Share this now!")
+        self.assertEqual(result["claims"], [])
+        self.assertFalse(result["checked_live"])
+
+    def test_explorer_link_encodes_claim(self):
+        link = factcheck_explorer_link("The library closed in 2020")
+        self.assertTrue(link.startswith(
+            "https://toolbox.google.com/factcheck/explorer/search/"))
+        self.assertIn("The%20library%20closed%20in%202020", link)
+
+
+class TestFactcheckSection(unittest.TestCase):
+    def test_checked_shows_publisher_rating_and_link(self):
+        factcheck = {"claims": [{
+            "claim": "The city library closed in 2020",
+            "status": "checked",
+            "reviews": [{"publisher": "Maine Fact Check",
+                         "title": "No, the city library did not close",
+                         "textualRating": "False",
+                         "url": "https://example.com/factcheck/library"}],
+            "search_url": "https://toolbox.google.com/factcheck/explorer/search/x",
+            "note": ""}], "checked_live": True}
+        section = build_factcheck_section(factcheck)
+        self.assertIn("WHAT THE SOURCES SAY", section)
+        self.assertIn("Maine Fact Check", section)
+        self.assertIn('"False"', section)
+        self.assertIn("https://example.com/factcheck/library", section)
+        self.assertIn("never calls a post true or false", section)
+
+    def test_no_match_says_so_plainly(self):
+        factcheck = {"claims": [{
+            "claim": "The city council voted 9 to 2",
+            "status": "no fact-check found", "reviews": [],
+            "search_url": "https://toolbox.google.com/x", "note": ""}],
+            "checked_live": True}
+        section = build_factcheck_section(factcheck)
+        self.assertIn("No fact-check found", section)
+        self.assertIn("does not mean it is true or false", section)
+
+    def test_not_checked_has_search_link(self):
+        factcheck = {"claims": [{
+            "claim": "The city council voted 9 to 2",
+            "status": "not checked", "reviews": [],
+            "search_url": "https://toolbox.google.com/factcheck/explorer/search/y",
+            "note": ""}], "checked_live": False}
+        section = build_factcheck_section(factcheck)
+        self.assertIn("Not checked", section)
+        self.assertIn("toolbox.google.com", section)
+
+    def test_error_shows_failure_and_link(self):
+        factcheck = {"claims": [{
+            "claim": "The city council voted 9 to 2",
+            "status": "error", "reviews": [],
+            "search_url": "https://toolbox.google.com/factcheck/explorer/search/y",
+            "note": "The fact-check service could not be reached."}],
+            "checked_live": True}
+        section = build_factcheck_section(factcheck)
+        self.assertIn("lookup failed", section)
+        self.assertIn("could not be reached", section)
+
+    def test_no_claims_says_nothing_to_look_up(self):
+        section = build_factcheck_section({"claims": [], "checked_live": False})
+        self.assertIn("No checkable claims were found", section)
+
+
+class TestFactcheckReport(unittest.TestCase):
+    def test_report_includes_section_by_default_no_key(self):
+        post = base_post(
+            text="The mayor said the library will cost $4 million and open in 2027.")
+        report = build_report(post, score_post(post))
+        self.assertIn("WHAT THE SOURCES SAY", report)
+        self.assertIn('Claim: "The mayor said the library will cost $4 million and open in 2027."', report)
+        self.assertIn("Not checked", report)
+        self.assertLess(report.index("WHAT THE SOURCES SAY"),
+                        report.index("HOW THIS WAS CHECKED"))
+        self.assertLess(report.index("ORIGIN"),
+                        report.index("WHAT THE SOURCES SAY"))
+
+    def test_report_with_checked_factcheck(self):
+        post = base_post(
+            text="The city library closed in 2020.")
+        factcheck = {"claims": [{
+            "claim": "The city library closed in 2020",
+            "status": "checked",
+            "reviews": [{"publisher": "Maine Fact Check",
+                         "title": "No, the city library did not close",
+                         "textualRating": "False",
+                         "url": "https://example.com/factcheck/library"}],
+            "search_url": "https://toolbox.google.com/x", "note": ""}],
+            "checked_live": True}
+        report = build_report(post, score_post(post), factcheck=factcheck)
+        self.assertIn("Maine Fact Check", report)
+        self.assertIn('"False"', report)
+
+    def test_how_checked_names_factcheck_step(self):
+        post = base_post(
+            text="The mayor said the library will cost $4 million.")
+        result = score_post(post)
+        checked = build_how_checked(
+            post, result,
+            factcheck={"claims": [{
+                "claim": "The mayor said the library will cost $4 million.",
+                "status": "not checked", "reviews": [],
+                "search_url": "https://toolbox.google.com/x", "note": ""}],
+                "checked_live": False})
+        self.assertIn("Fact-checking:", checked)
+        self.assertIn("no fact-check key is set up", checked)
+
+    def test_how_checked_live_factcheck(self):
+        post = base_post(text="The city library closed in 2020.")
+        result = score_post(post)
+        checked = build_how_checked(
+            post, result,
+            factcheck={"claims": [{
+                "claim": "The city library closed in 2020",
+                "status": "checked",
+                "reviews": [{"publisher": "Maine Fact Check"}],
+                "search_url": "https://toolbox.google.com/x", "note": ""}],
+                "checked_live": True})
+        self.assertIn("1 of them had already been fact-checked", checked)
+
+    def test_report_without_claims_says_so(self):
+        post = base_post(text="The library book sale is on Saturday.")
+        report = build_report(post, score_post(post))
+        self.assertIn("No checkable claims were found", report)
+
+
+class TestFactcheckApiKey(unittest.TestCase):
+    def test_env_key_wins(self):
+        import os
+        old = os.environ.get("FACTCHECK_API_KEY")
+        os.environ["FACTCHECK_API_KEY"] = "fc-test-key"
+        try:
+            self.assertEqual(factcheck_api_key(), "fc-test-key")
+        finally:
+            if old is None:
+                del os.environ["FACTCHECK_API_KEY"]
+            else:
+                os.environ["FACTCHECK_API_KEY"] = old
+
+    def test_no_key_is_none(self):
+        import os
+        old = os.environ.pop("FACTCHECK_API_KEY", None)
+        try:
+            self.assertIsNone(factcheck_api_key())
+        finally:
+            if old is not None:
+                os.environ["FACTCHECK_API_KEY"] = old
+
+
+class TestFactcheckWeb(unittest.TestCase):
+    def test_form_page_mentions_fact_checking(self):
+        import app as webapp
+        html = webapp.form_page()
+        self.assertIn("fact-check", html.lower())
+        self.assertIn("published fact-checkers", html)
+
+    def test_final_post_text_feeds_claims(self):
+        import app as webapp
+        form = {
+            "text": "The mayor said the library will cost $4 million.",
+            "ocr_text": "",
+            "text_source": "typed",
+            "ocr_note": "",
+            "account_name": "",
+            "account_type": "ordinary",
+            "post_date": "",
+            "post_url": "",
+            "age_months": "",
+            "has_photo": "",
+            "followers": "",
+            "following": "",
+            "generic_name": "",
+            "links_json": "[]",
+        }
+        post = webapp._final_post(form)
+        claims = extract_claims(post["text"])
+        self.assertEqual(len(claims), 1)
+        self.assertIn("$4 million", claims[0])
 
 
 if __name__ == "__main__":

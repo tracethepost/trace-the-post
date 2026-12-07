@@ -4,7 +4,10 @@ Trace the Post — paste-a-post web app (test version).
 Wraps the v4 scoring engine (trace_the_post.py) in a small FastAPI app.
 
 The front door (Dec 6, 2026 rebuild): the user pastes the POST TEXT and
-the app does the looking up. No questionnaire up front.
+the app does the looking up. No questionnaire up front. (Dec 7, 2026:
+a screenshot of the post can be uploaded instead — the app reads the
+words out of the picture with OCR and scores those, showing the words
+it read so the reader can correct them.)
 
   GET  /            paste-the-post form (text, account name, optional
                     date / post link / account details)
@@ -24,6 +27,14 @@ Design notes (from the v4 checklist, and from Mandy's Dec 6 direction):
     things up to use the app: the app extracts the links itself, checks
     them against the state-media list, looks up how new the domains are,
     and checks the account name against known official accounts.
+  - When the post is a picture, the reader uploads a screenshot and
+    the app reads the words out of it (OCR.space free API) and scores
+    those words like pasted text. The words it read are shown on the
+    next page in an editable box, so misreads can be corrected before
+    the report. If the words cannot be read, the app says so plainly
+    and falls back to the pasted text — or asks the reader to type the
+    text in. Uploaded images are processed in memory only and never
+    saved.
   - The post link the user gives is for reference only — the app never
     opens or fetches it.
   - After the automatic scores, at most three quick optional confirms
@@ -36,6 +47,15 @@ Design notes (from the v4 checklist, and from Mandy's Dec 6 direction):
     with "How this was checked" — a plain-language account of every
     check, so each conclusion is traceable to a check the reader can
     read about right there.
+  - Fact-checking (Dec 7, 2026): the report also pulls the checkable
+    claims out of the post and looks each one up against published
+    fact-checkers (Google Fact Check Tools API, key from the
+    FACTCHECK_API_KEY environment variable). Any verdict shown comes
+    from the named fact-checker, with a link — the app never calls a
+    post true or false on its own. No match means "no fact-check
+    found", and without a key the report lists the claims with a
+    one-click search link for each one. The check runs on the final
+    report text, so it covers words read out of a screenshot too.
   - Nothing here proves origin or intent. The report lists which signals
     fired and lets the reader judge.
 """
@@ -49,10 +69,22 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from trace_the_post import (
     build_how_checked,
     build_report,
+    check_claims,
+    factcheck_api_key,
+    ocr_extract_text,
+    prepare_image_for_ocr,
     score_post,
 )
 
 app = FastAPI(title="Trace the Post (test version)")
+
+# Screenshot uploads: PNG/JPG (and friends) only, max 5 MB. The OCR
+# service itself caps files at 1 MB on the free plan — larger images
+# are shrunk in memory first (see prepare_image_for_ocr).
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+ALLOWED_IMAGE_TYPES = {
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp",
+}
 
 # ---------------------------------------------------------------------------
 # Form content
@@ -142,7 +174,7 @@ def _confirm_block(code, question, hint):
     )
 
 
-def form_page(error=""):
+def form_page(error="", text="", account_name=""):
     account_opts = "\n".join(
         '<option value="%s">%s</option>' % (v, n) for v, n in ACCOUNT_TYPES)
     err = ('<p class="error">%s</p>' % html.escape(error)) if error else ""
@@ -153,20 +185,29 @@ def form_page(error=""):
 <style>%s</style></head><body>
 <h1>Trace the Post</h1>
 <p class="sub"><strong>Paste a post, see where it came from and what it's trying to do.</strong></p>
-<p>Trace the Post scores a social media post against a published checklist of signals from documented influence operations: the language it uses, the outlets it links to, whether its wording matches a known operation, how new its account and linked domains are, and the manipulation techniques inside it — loaded framing, unsourced claims, impersonation, fake personas. You get two clear scores, origin and manipulation, with every signal that fired listed right beside them. No black box, no flat verdict: the evidence is there for you to judge.</p>
+<p>Trace the Post scores a social media post against a published checklist of signals from documented influence operations: the language it uses, the outlets it links to, whether its wording matches a known operation, how new its account and linked domains are, and the manipulation techniques inside it — loaded framing, unsourced claims, impersonation, fake personas. It also pulls the checkable claims out of the post and looks each one up against published fact-checkers, so you can see what the sources say about whether the content is true. Any verdict shown comes from the fact-checker, with a link — never from the app. You get two clear scores, origin and manipulation, with every signal that fired listed right beside them. No black box, no flat verdict: the evidence is there for you to judge.</p>
 <h2>How it checks a post</h2>
-<p>You paste the post text — that's it. The app reads what language it's in, pulls every link out of the text and checks the domains against a list of known state-media outlets, looks up how recently those domains were registered, and checks the account name against known official accounts — embassies and state-media outlets. It also scans for loaded wording. What it can't work out on its own, it asks you — at most three quick questions, all optional. Every score comes from the signals that fired, and the report shows each one and how it was checked.</p>
+<p>You paste the post text — that's it. The app reads what language it's in, pulls every link out of the text and checks the domains against a list of known state-media outlets, looks up how recently those domains were registered, and checks the account name against known official accounts — embassies and state-media outlets. It also scans for loaded wording, and it pulls out the checkable claims — numbers, dates, quotes, who-said-what — and looks each one up against published fact-checkers. When the post is a picture — a screenshot, a meme, a photo with words on it — upload the screenshot instead and the app reads the words out of it and scores those. What it can't work out on its own, it asks you — at most three quick questions, all optional. Every score comes from the signals that fired, and the report shows each one and how it was checked.</p>
 <h2>Check a post</h2>
 %s
-<form method="post" action="/analyze">
+<form method="post" action="/analyze" enctype="multipart/form-data">
 <label for="text">Post text</label>
-<textarea id="text" name="text" required
- placeholder="Paste the post text here — the whole post, links and all."></textarea>
+<textarea id="text" name="text"
+ placeholder="Paste the post text here — the whole post, links and all.">%s</textarea>
 <p class="hint">The app pulls the links out of the text itself. You do not
-have to list them.</p>
+have to list them. Or upload a screenshot below instead — the app
+reads the words out of the picture.</p>
+
+<label for="screenshot">Screenshot of the post — optional</label>
+<input type="file" id="screenshot" name="screenshot"
+ accept="image/png,image/jpeg,image/gif,image/webp,image/bmp">
+<p class="hint">Use this when the post is a picture. The app reads the
+words out of the screenshot and scores those, and shows you the words
+it read so you can correct them. Max 5 MB. The image is only used to
+read the text — it is not saved anywhere.</p>
 
 <label for="account_name">Account name or handle</label>
-<input type="text" id="account_name" name="account_name"
+<input type="text" id="account_name" name="account_name" value="%s"
  placeholder="e.g. Russian Embassy in London (optional)">
 <p class="hint">The name as it appears on the post. The app checks it
 against known official accounts — embassies and state-media outlets —
@@ -220,9 +261,15 @@ when it is a different fact from any link in the post.</p>
 <p>Paste a post, and it scores it against a published checklist of signals from documented influence operations: the language it uses, the outlets it links to, whether its wording matches a known operation, how new its account and linked domains are — and the techniques inside it, from loaded framing and unsourced claims to impersonation and fake personas.</p>
 <p>Some things it checks on its own. The judgment calls, the ones that need a human eye, it asks you as plain questions, so you see the reasoning instead of getting a black-box verdict. Then you get your report: two clear scores, one for origin and one for manipulation, with every signal that fired listed right beside them.</p>
 <p>No flat yes or no. No hidden verdict. Just the evidence, so you can judge for yourself.</p>
-<p class="small">Test version, Dec 6, 2026. Unvalidated against the 40
-hand-scored posts — see README.md. The domain-age signal is a candidate.</p>
-</body></html>""" % (PAGE_CSS, err, account_opts)
+<p class="small">Test version, Dec 7, 2026. Unvalidated against the 40
+hand-scored posts — see README.md. The domain-age signal is a candidate.
+Screenshots are read with the OCR.space free API; uploaded images are
+sent there only to read the text and are not stored by the app.
+Fact-checking looks claims up against published fact-checkers; live
+lookups need a free Google Fact Check Tools key (see README.md) — without
+one, the report lists the claims with a link to check each one yourself.</p>
+</body></html>""" % (PAGE_CSS, err, html.escape(text),
+                     html.escape(account_name, quote=True), account_opts)
 
 
 def _auto_summary_html(post, result):
@@ -260,10 +307,33 @@ def _auto_summary_html(post, result):
     return "\n".join(lines)
 
 
-def check_page(post, result, links):
-    """Step 2: automatic scores + the optional quick check."""
+def check_page(post, result, links, ocr_text="", ocr_error=None):
+    """Step 2: automatic scores + the optional quick check.
+
+    When the scored text came from a screenshot, `ocr_text` is the text
+    the app read out of it, shown here in an editable box so the reader
+    can correct anything misread before the report is built. When the
+    screenshot could not be read, `ocr_error` says so plainly.
+    """
     summary = _auto_summary_html(post, result)
     confirms = "\n".join(_confirm_block(c, q, h) for c, q, h in QUICK_CONFIRMS)
+    ocr_block = ""
+    if ocr_error:
+        ocr_block = (
+            '<div class="check"><p class="error">The app could not read '
+            'the words out of your screenshot: %s</p>'
+            '<p>Only the text you pasted was scored. If you want the '
+            "picture's words scored, type them into the post text box "
+            "and start over — or try a clearer screenshot.</p></div>"
+            % html.escape(ocr_error))
+    elif ocr_text:
+        ocr_block = (
+            '<h2>Words read from your screenshot</h2>'
+            '<p class="hint">Check this — the app reads pictures, not '
+            'minds. Correct anything it misread before you finish the '
+            'report. This text is scored together with the text you '
+            'pasted.</p>'
+            '<textarea name="ocr_text">%s</textarea>' % html.escape(ocr_text))
     b1_block = ""
     preflag = result.get("auto", {}).get("b1_preflag", [])
     if preflag:
@@ -289,8 +359,10 @@ def check_page(post, result, links):
 <input type="hidden" name="following" value="%s">
 <input type="hidden" name="generic_name" value="%s">
 <input type="hidden" name="links_json" value='%s'>
+<input type="hidden" name="text_source" value="%s">
+<input type="hidden" name="ocr_note" value="%s">
 """ % (
-        html.escape(post.get("text", ""), quote=True),
+        html.escape(post.get("pasted_text", post.get("text", "")), quote=True),
         html.escape(account.get("name", ""), quote=True),
         html.escape(account.get("type", ""), quote=True),
         html.escape(post.get("post_date") or "", quote=True),
@@ -302,6 +374,8 @@ def check_page(post, result, links):
         html.escape(str(account.get("following") if account.get("following") is not None else ""), quote=True),
         "yes" if account.get("generic_name") else "",
         html.escape(json.dumps(links), quote=True),
+        html.escape(post.get("text_source") or "typed", quote=True),
+        html.escape(post.get("ocr_note") or "", quote=True),
     )
     return """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -313,6 +387,7 @@ def check_page(post, result, links):
 answer only what you know, or skip them all and finish the report.</p>
 %s
 <form method="post" action="/report">
+%s
 <h2>Quick check (optional)</h2>
 %s
 %s
@@ -325,7 +400,7 @@ operation report you checked against (optional):</p>
 <button type="submit">Finish my report</button>
 </form>
 <p><a href="/">← Start over with another post</a></p>
-</body></html>""" % (PAGE_CSS, summary, confirms, b1_block, a5_block, hidden)
+</body></html>""" % (PAGE_CSS, summary, ocr_block, confirms, b1_block, a5_block, hidden)
 
 
 def report_page(report_text):
@@ -389,8 +464,13 @@ def _empty_manual():
 def _step1_post(form):
     """Step 1: paste the post. Automatic scoring only — no judgment
     questions on this path at all."""
+    text = form.get("text") or ""
     return {
-        "text": form.get("text") or "",
+        "text": text,
+        "pasted_text": text,
+        "ocr_text": "",
+        "ocr_note": "",
+        "text_source": "typed",
         "original_language": "en",
         "bio": "",
         "links": [],
@@ -435,7 +515,9 @@ def _manual_from_confirms(form, account):
 
 def _final_post(form):
     """Step 2: rebuild the post from the hidden fields, plus the user's
-    optional confirms."""
+    optional confirms. The OCR text comes back from the editable box on
+    the step-2 page, so corrections the reader made are what gets
+    scored."""
     try:
         links = json.loads(form.get("links_json") or "[]")
         if not isinstance(links, list):
@@ -443,8 +525,15 @@ def _final_post(form):
     except (ValueError, TypeError):
         links = []
     account = _account_from_form(form)
+    pasted = form.get("text") or ""
+    ocr_text = (form.get("ocr_text") or "").strip()
+    parts = [p for p in (pasted.strip(), ocr_text) if p]
     return {
-        "text": form.get("text") or "",
+        "text": "\n".join(parts),
+        "pasted_text": pasted,
+        "ocr_text": ocr_text,
+        "ocr_note": (form.get("ocr_note") or "").strip(),
+        "text_source": (form.get("text_source") or "typed"),
         "original_language": "en",
         "bio": "",
         "links": links,
@@ -456,6 +545,66 @@ def _final_post(form):
     }
 
 
+def _sniff_image_type(data):
+    """Image format from magic bytes, or None if not a known image."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[:2] == b"BM":
+        return "bmp"
+    return None
+
+
+def process_screenshot(data, content_type, filename, ocr_fn=None):
+    """Validate and OCR one uploaded screenshot.
+
+    Returns {"ocr_text": str, "error": str|None, "kind": str|None}.
+    `error` is a plain-language reason nothing could be read; `kind`
+    is "validation" (the file itself was rejected — not an image, or
+    over 5 MB) or "ocr" (the file was fine but the words could not be
+    read). `ocr_fn` is injectable for tests; defaults to the live
+    OCR.space call. The image is processed in memory only and never
+    saved to disk.
+    """
+    if not data:
+        return {"ocr_text": "", "error": "No image was uploaded.",
+                "kind": "validation"}
+    if len(data) > MAX_UPLOAD_BYTES:
+        return {"ocr_text": "",
+                "error": "That image is over 5 MB — the app only takes "
+                         "screenshots up to 5 MB. Try a smaller or cropped "
+                         "screenshot.",
+                "kind": "validation"}
+    if ((content_type or "") not in ALLOWED_IMAGE_TYPES
+            and _sniff_image_type(data) is None):
+        return {"ocr_text": "",
+                "error": "That file is not an image (PNG or JPG). Upload a "
+                         "screenshot of the post instead.",
+                "kind": "validation"}
+    if _sniff_image_type(data) is None:
+        return {"ocr_text": "",
+                "error": "That file could not be read as an image. Upload a "
+                         "PNG or JPG screenshot of the post instead.",
+                "kind": "validation"}
+    try:
+        prepared, prepared_name, _note = prepare_image_for_ocr(
+            data, filename or "screenshot.png")
+    except ValueError as exc:
+        return {"ocr_text": "", "error": str(exc) + ". Upload a smaller "
+                "screenshot, or type the post text in yourself.",
+                "kind": "validation"}
+    extract = ocr_fn or ocr_extract_text
+    text, error = extract(prepared, prepared_name)
+    if error:
+        return {"ocr_text": "", "error": error, "kind": "ocr"}
+    return {"ocr_text": text, "error": None, "kind": None}
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -463,13 +612,49 @@ def _final_post(form):
 @app.post("/analyze", response_class=HTMLResponse)
 async def analyze(request: Request):
     form = await request.form()
+    pasted = (form.get("text") or "")
+    account_name = (form.get("account_name") or "").strip()
     post = _step1_post(form)
+    ocr_text, ocr_error, ocr_note = "", None, ""
+    text_source = "typed"
+    upload = form.get("screenshot")
+    if upload is not None and getattr(upload, "filename", ""):
+        data = await upload.read()
+        shot = process_screenshot(data, upload.content_type, upload.filename)
+        if shot["error"] and shot["kind"] == "validation":
+            # Bad file — reject it and send the reader back to the form,
+            # with what they typed kept in place.
+            return form_page(error=shot["error"], text=pasted,
+                             account_name=account_name)
+        if shot["error"]:
+            # The file was fine but the words could not be read. Fall
+            # back to the pasted text if there is any; otherwise send
+            # the reader back to type the text in.
+            ocr_error = shot["error"]
+            if not pasted.strip():
+                return form_page(
+                    error=ocr_error + " Type the words from the post in "
+                    "yourself — that is all the app needs to start.",
+                    text=pasted, account_name=account_name)
+            ocr_note = ocr_error + " Only the text you pasted was scored."
+        else:
+            ocr_text = shot["ocr_text"]
+            text_source = "both" if pasted.strip() else "screenshot"
+    parts = [p for p in (pasted.strip(), ocr_text.strip()) if p]
+    post["text"] = "\n".join(parts)
+    post["ocr_text"] = ocr_text
+    post["ocr_note"] = ocr_note
+    post["text_source"] = text_source
     if not post["text"].strip():
-        return form_page(error="Paste the post text first — that is all the app needs to start.")
+        return form_page(
+            error="Paste the post text first — or upload a screenshot of "
+                  "the post. That is all the app needs to start.",
+            text=pasted, account_name=account_name)
     # Automatic checks, including live domain-age lookups for the links
     # the app pulled out of the text.
     result = score_post(post, resolve_dates=True)
-    return check_page(post, result, result["links"])
+    return check_page(post, result, result["links"],
+                      ocr_text=ocr_text, ocr_error=ocr_error)
 
 
 @app.post("/report", response_class=HTMLResponse)
@@ -477,11 +662,15 @@ async def report(request: Request):
     form = await request.form()
     post = _final_post(form)
     if not post["text"].strip():
-        return form_page(error="Paste the post text first — that is all the app needs to start.")
+        return form_page(
+            error="Paste the post text first — or upload a screenshot of "
+                  "the post. That is all the app needs to start.")
     # Links already carry their registration dates from step 1; no
-    # second RDAP round.
+    # second RDAP round. The fact-check step runs here, on the final
+    # text — including any OCR text the reader corrected on step 2.
     result = score_post(post)
-    return report_page(build_report(post, result))
+    factcheck = check_claims(post["text"], api_key=factcheck_api_key())
+    return report_page(build_report(post, result, factcheck=factcheck))
 
 
 @app.post("/api/analyze")
@@ -492,6 +681,8 @@ async def api_analyze(request: Request):
     """
     post = await request.json()
     result = score_post(post, resolve_dates=bool(post.get("resolve_dates")))
+    factcheck = check_claims(post.get("text", ""),
+                             api_key=factcheck_api_key())
     return JSONResponse({
         "layer_a_total": result["layer_a_total"],
         "layer_a_label": result["layer_a_label"],
@@ -504,8 +695,9 @@ async def api_analyze(request: Request):
         "notes": result["notes"],
         "links": result["links"],
         "auto": result["auto"],
-        "report": build_report(post, result),
-        "how_checked": build_how_checked(post, result),
+        "factcheck": factcheck,
+        "report": build_report(post, result, factcheck=factcheck),
+        "how_checked": build_how_checked(post, result, factcheck=factcheck),
     })
 
 
